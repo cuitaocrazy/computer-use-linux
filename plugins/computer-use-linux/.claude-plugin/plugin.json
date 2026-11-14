@@ -26,7 +26,8 @@
         "mcp"
       ],
       "env": {
-        "COMPUTER_USE_LINUX_INDICATOR_HIDE_TEXT": "1"
+        "COMPUTER_USE_LINUX_INDICATOR_HIDE_TEXT": "1",
+        "COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP": "1"
       }
     }
   }
