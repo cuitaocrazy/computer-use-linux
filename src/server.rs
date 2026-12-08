@@ -13,10 +13,10 @@ use crate::diagnostics::{
 use crate::diagnostics_cache::DiagnosticsCache;
 use crate::gnome_extension::{setup_window_targeting_report, WindowTargetingSetupReport};
 use crate::remote_desktop::{
-    click as portal_click, drag as portal_drag, keysyms_for_text, press_key_chord,
+    click as portal_click, drag as portal_drag, fold_crlf, keysyms_for_text, press_key_chord,
     press_keycode_chord, scroll as portal_scroll, start_portal_keyboard_session,
     start_portal_pointer_session, type_text_with_keysyms, InputOperationGuard, PointerButton,
-    PortalKey, PortalKeyboardSession, PortalPointerSession, ScrollDirection,
+    PortalKey, PortalKeyboardSession, PortalPointerSession, PortalRefusal, ScrollDirection,
 };
 use crate::screenshot::{
     capture_screenshot_raw, prepare_screenshot_payload, RawScreenshotCapture, ScreenshotCapture,
@@ -61,6 +61,8 @@ use tokio::{
 use xkeysym::key as xkey;
 use zbus::{Connection as ZbusConnection, Proxy as ZbusProxy};
 
+mod gnome_clipboard;
+
 const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 // Linux limits each exec argument (including its NUL) to 32 pages, at least
 // 128 KiB on supported platforms. Reject oversized text before sending input.
@@ -99,6 +101,10 @@ struct CachedAccessibilitySnapshot {
     /// Encoding of the result the nodes were returned in; get_tree_page pages
     /// them in the same one.
     detail: NodeDetail,
+    /// The whole compacted tree, when `nodes` is the interactive_only view
+    /// of it. Only get_tree_page reads it: actions resolve against `nodes`,
+    /// exactly as before this field existed.
+    search_nodes: Option<Vec<AccessibilityNode>>,
     /// The AT-SPI window the tree was narrowed to, when the app exposes
     /// several windows under one root. A post-action tree with no window
     /// target of its own keeps the same scope.
@@ -198,6 +204,9 @@ impl ElementObservationTarget {
 struct TreeShape {
     detail: NodeDetail,
     window_scope: Option<String>,
+    /// The whole compacted tree when the stored nodes are its interactive_only
+    /// view, kept for get_tree_page searches only.
+    search_tree: Option<Vec<AccessibilityNode>>,
 }
 
 /// Whether an action brought its target window to the front, so a
@@ -287,10 +296,15 @@ pub struct ComputerUseLinux {
     snapshot_ids: Arc<SnapshotIds>,
     portal_pointer_session: Arc<Mutex<Option<PortalPointerSession>>>,
     portal_keyboard_session: Arc<Mutex<Option<PortalKeyboardSession>>>,
+    portal_clipboard_session:
+        Arc<tokio::sync::Mutex<Option<crate::remote_desktop::PortalClipboardSession>>>,
     /// Lazily-created uinput absolute pointer (preferred coordinate backend).
     abs_pointer: Arc<Mutex<Option<crate::abs_pointer::AbsPointer>>>,
     portal_session_init_lock: Arc<tokio::sync::Mutex<()>>,
     input_operation_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Set once this server has told a caller that background delivery has
+    /// no route here; later such calls use focused input without asking.
+    background_notice_shown: Arc<std::sync::atomic::AtomicBool>,
     kde_clipboard_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached physical desktop size from the most recent full-frame capture;
     /// used for off-screen warnings and portal logical-coordinate mapping.
@@ -312,6 +326,8 @@ pub struct ComputerUseLinux {
     /// Set for HTTP: a remote client gets no file writes on the host, so
     /// screenshot_file_path is refused.
     http_transport: bool,
+    /// Persistent JS REPL worker for scripted desktop automation. Opt-in host code execution, like run_shell.
+    repl: Arc<crate::repl::ReplSession>,
 }
 
 /// The monitor layout of the cached capture. `generation` counts captures,
@@ -390,19 +406,53 @@ fn sanitize_unsigned_integer_formats(value: &mut serde_json::Value) {
 
 impl ComputerUseLinux {
     fn mcp_tool_router(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-        self.router_with_completion(env::var(COMPLETION_ENABLE_ENV).as_deref() == Ok("1"))
+        self.router_with_options(
+            env::var(COMPLETION_ENABLE_ENV).as_deref() == Ok("1"),
+            crate::repl::repl_enabled_for_transport(self.http_transport),
+            crate::repl::repl_only_enabled(self.http_transport),
+        )
     }
 
+    #[cfg(test)]
     fn router_with_completion(
         &self,
         enabled: bool,
     ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        self.router_with_options(enabled, false, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn router_for_test(
+        &self,
+        completion_enabled: bool,
+        repl_enabled: bool,
+        repl_only: bool,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        self.router_with_options(completion_enabled, repl_enabled, repl_only)
+    }
+
+    fn router_with_options(
+        &self,
+        completion_enabled: bool,
+        repl_enabled: bool,
+        repl_only: bool,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         let mut router = Self::tool_router();
-        if !enabled {
-            router.map.remove("complete_interaction");
-        }
-        if !shell_execution_enabled() {
-            router.map.remove("run_shell");
+        if repl_only && repl_enabled {
+            router
+                .map
+                .retain(|name, _| matches!(name.as_ref(), "js" | "js_reset"));
+        } else {
+            if !completion_enabled {
+                router.map.remove("complete_interaction");
+            }
+            if !shell_execution_enabled() {
+                router.map.remove("run_shell");
+            }
+            if !repl_enabled {
+                router.map.remove("js");
+                router.map.remove("js_reset");
+            }
         }
         for route in router.map.values_mut() {
             let input_schema = Arc::make_mut(&mut route.attr.input_schema);
@@ -416,6 +466,144 @@ impl ComputerUseLinux {
             }
         }
         router
+    }
+
+    pub(crate) fn is_http_transport(&self) -> bool {
+        self.http_transport
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_http_transport_for_test(&mut self, value: bool) {
+        self.http_transport = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_tool_router_for_test(
+        &self,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        self.mcp_tool_router()
+    }
+
+    pub(crate) async fn dispatch_internal_tool(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> CallToolResult {
+        let accepts_file = matches!(
+            name,
+            "screenshot"
+                | "get_app_state"
+                | "activate_window"
+                | "move_window"
+                | "resize_window"
+                | "click"
+                | "perform_action"
+                | "set_value"
+                | "scroll"
+                | "drag"
+                | "press_key"
+                | "type_text"
+        );
+        if let Some(obj) = args.as_object() {
+            if let Some(refusal) =
+                screenshot_file_refusal(name, Some(obj), accepts_file, self.http_transport)
+            {
+                return CallToolResult::error(vec![ContentBlock::text(refusal)]);
+            }
+        }
+
+        fn parse_args<T: serde::de::DeserializeOwned>(
+            name: &str,
+            args: serde_json::Value,
+        ) -> std::result::Result<T, CallToolResult> {
+            serde_json::from_value(args).map_err(|error| {
+                CallToolResult::error(vec![ContentBlock::text(format!(
+                    "invalid arguments for {name}: {error}"
+                ))])
+            })
+        }
+
+        fn json_to_call_result<T: Serialize>(value: Json<T>) -> CallToolResult {
+            match serde_json::to_value(&value.0) {
+                Ok(v) => CallToolResult::structured(v),
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    "failed to serialize tool result: {error}"
+                ))]),
+            }
+        }
+
+        fn finish_result(res: Result<CallToolResult, ErrorData>) -> CallToolResult {
+            match res {
+                Ok(r) => r,
+                Err(error) => {
+                    CallToolResult::error(vec![ContentBlock::text(error.message.to_string())])
+                }
+            }
+        }
+
+        match name {
+            "doctor" => json_to_call_result(self.doctor().await),
+            "setup_accessibility" => json_to_call_result(self.setup_accessibility().await),
+            "setup_window_targeting" => json_to_call_result(self.setup_window_targeting().await),
+            "list_apps" => json_to_call_result(self.list_apps().await),
+            "list_windows" => json_to_call_result(self.list_windows().await),
+            "focused_window" => json_to_call_result(self.focused_window().await),
+            "get_tree_page" => match parse_args::<GetTreePageParams>(name, args) {
+                Ok(p) => json_to_call_result(self.get_tree_page(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "activate_window" => match parse_args::<ActivateWindowParams>(name, args) {
+                Ok(p) => finish_result(self.activate_window(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "get_app_state" => match parse_args::<GetAppStateParams>(name, args) {
+                Ok(p) => finish_result(self.get_app_state(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "screenshot" => match parse_args::<ScreenshotParams>(name, args) {
+                Ok(p) => self.screenshot(Parameters(p)).await,
+                Err(err) => err,
+            },
+            "click" => match parse_args::<ClickParams>(name, args) {
+                Ok(p) => finish_result(self.click(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "perform_action" => match parse_args::<ActionParams>(name, args) {
+                Ok(p) => finish_result(self.perform_action(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "set_value" => match parse_args::<SetValueParams>(name, args) {
+                Ok(p) => finish_result(self.set_value(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "scroll" => match parse_args::<ScrollParams>(name, args) {
+                Ok(p) => finish_result(self.scroll(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "drag" => match parse_args::<DragParams>(name, args) {
+                Ok(p) => finish_result(self.drag(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "press_key" => match parse_args::<PressKeyParams>(name, args) {
+                Ok(p) => finish_result(self.press_key(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "type_text" => match parse_args::<TypeTextParams>(name, args) {
+                Ok(p) => finish_result(self.type_text(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "move_window" => match parse_args::<MoveWindowParams>(name, args) {
+                Ok(p) => finish_result(self.move_window(Parameters(p)).await),
+                Err(err) => err,
+            },
+            "resize_window" => match parse_args::<ResizeWindowParams>(name, args) {
+                Ok(p) => finish_result(self.resize_window(Parameters(p)).await),
+                Err(err) => err,
+            },
+            _ => CallToolResult::error(vec![ContentBlock::text(format!(
+                "tool {name:?} is not callable from run_batch or js"
+            ))]),
+        }
     }
 }
 
@@ -523,7 +711,7 @@ impl ComputerUseLinux {
 
     #[tool(
         name = "get_tree_page",
-        description = "Return a page of the accessibility tree from the latest get_app_state or include_tree snapshot, starting at node offset (default 0). Use it when a tree was too large to return inline (accessibility_tree_spill is set) and the host cannot read the spill file; page with next_offset until it is null. Element indices match the snapshot, so element_index actions work on these nodes. Pass the snapshot's snapshot_id to refuse a page from a tree a later snapshot replaced. It does not read the desktop again.",
+        description = "Return a page of the accessibility tree from the latest get_app_state or include_tree snapshot, starting at node offset (default 0). Use it when a tree was too large to return inline (accessibility_tree_spill is set) and the host cannot read the spill file; page with next_offset until it is null. Element indices match the snapshot, so element_index actions work on these nodes. Pass the snapshot's snapshot_id to refuse a page from a tree a later snapshot replaced. It does not read the desktop again. To search instead of paging everything, pass query (text in a node's name, text or description), role, or within (an element_index whose subtree to read); with tree_detail=\"minimal\" a search returns only the matching text. The cache holds the whole tree even after get_app_state interactive_only, so interactive_only=false reads page text that view left out.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -535,11 +723,35 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<GetTreePageParams>,
     ) -> Json<GetTreePageOutput> {
-        let (id, nodes, detail) = self
+        // Copy only what this request reads: the cached nodes for an unfiltered
+        // page in the snapshot's own view (as before), the whole tree for a
+        // filter or the other view.
+        let (id, cached_detail, cached_interactive, nodes, whole) = self
             .last_snapshot
             .lock()
-            .map(|snapshot| (snapshot.id.clone(), snapshot.nodes.clone(), snapshot.detail))
+            .map(|snapshot| {
+                let cached_interactive = snapshot.search_nodes.is_some();
+                let interactive_only = params.interactive_only.unwrap_or(cached_interactive);
+                let filtered = params.has_filter() || interactive_only != cached_interactive;
+                let nodes = (!filtered || (interactive_only && cached_interactive))
+                    .then(|| snapshot.nodes.clone());
+                let whole = filtered.then(|| {
+                    snapshot
+                        .search_nodes
+                        .clone()
+                        .unwrap_or_else(|| snapshot.nodes.clone())
+                });
+                (
+                    snapshot.id.clone(),
+                    snapshot.detail,
+                    cached_interactive,
+                    nodes,
+                    whole,
+                )
+            })
             .unwrap_or_default();
+        let detail = params.tree_detail.unwrap_or(cached_detail);
+        let interactive_only = params.interactive_only.unwrap_or(cached_interactive);
         let offset = params.offset.unwrap_or(0);
         let checked = self
             .require_snapshot_id("get_tree_page", params.snapshot_id.as_deref())
@@ -560,7 +772,44 @@ impl ComputerUseLinux {
                 message,
             });
         }
+        // Without a filter, and in the view the snapshot was returned in, page
+        // the cached nodes exactly as before. Anything else is read from the
+        // whole tree, so non-interactive text and containers stay searchable.
+        let filtered = whole.is_some();
+        let (cached_count, nodes) = match whole {
+            Some(whole) => {
+                // The snapshot's own interactive view, when it was taken with
+                // interactive_only; otherwise the view is computed on the
+                // whole tree.
+                let interactive_view = nodes.filter(|_| interactive_only && cached_interactive);
+                (
+                    whole.len(),
+                    tree_page_view(whole, interactive_view, interactive_only, &params),
+                )
+            }
+            None => {
+                let nodes = nodes.unwrap_or_default();
+                (nodes.len(), nodes)
+            }
+        };
         let mut page = tree_page(&nodes, detail, offset);
+        if filtered && cached_count > 0 && nodes.is_empty() {
+            page.message = format!(
+                "None of the {cached_count} cached nodes match; widen the query, role or within, or pass interactive_only=false."
+            );
+        } else if filtered && cached_count > 0 {
+            page.message.push_str(&format!(
+                " {} of the {cached_count} cached nodes match{}.",
+                nodes.len(),
+                if params.has_filter() {
+                    " the filters"
+                } else if interactive_only {
+                    " the interactive view"
+                } else {
+                    ": the whole tree"
+                }
+            ));
+        }
         page.snapshot_id = (!id.is_empty()).then_some(id);
         Json(page)
     }
@@ -680,7 +929,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "get_app_state",
         output_schema = rmcp::handler::server::tool::schema_for_output::<GetAppStateOutput>(),
-        description = "Get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it.",
+        description = "Get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill; accessibility_tree_partial=true whenever the result holds only part of the tree. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it. For low-token use pass tree_detail=\"minimal\" and max_tree_bytes (0 returns no nodes yet still caches the whole tree under the snapshot_id), then search the snapshot with get_tree_page query, role or within.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -827,7 +1076,15 @@ impl ComputerUseLinux {
         let mut unmatched_pid_note = None;
         let mut window_scope = None;
         let mut interactive_note = None;
-        let detail = NodeDetail::from_verbose(verbose);
+        let detail = params
+            .tree_detail
+            .unwrap_or_else(|| NodeDetail::from_verbose(verbose));
+        let interactive_only = params.interactive_only.unwrap_or(false);
+        let max_tree_bytes = params.max_tree_bytes;
+        // interactive_only trims the result and the nodes actions resolve
+        // against, as before; the whole tree is kept beside them so
+        // get_tree_page can still search the page's text.
+        let mut search_tree: Option<Vec<AccessibilityNode>> = None;
         let (accessibility_tree, accessibility_tree_raw_count, accessibility_error, tree_read) =
             if diagnostics.readiness.can_build_accessibility_tree {
                 let target_pid = accessibility_snapshot_target_pid(
@@ -872,9 +1129,10 @@ impl ComputerUseLinux {
                             accessibility_tree_truncated,
                         );
                         shell_only_note = note;
-                        let nodes = if params.interactive_only.unwrap_or(false) {
+                        let nodes = if interactive_only {
                             let compacted = nodes.len();
-                            let nodes = interactive_accessibility_tree(nodes);
+                            let (nodes, whole) = interactive_view_and_search_tree(nodes);
+                            search_tree = Some(whole);
                             interactive_note = Some(format!(
                                 "interactive_only kept {} of {compacted} compacted nodes; element_index values match the full tree.",
                                 nodes.len()
@@ -946,6 +1204,7 @@ impl ComputerUseLinux {
                     TreeShape {
                         detail,
                         window_scope: window_scope.clone(),
+                        search_tree: search_tree.take(),
                     },
                 )
                 .await;
@@ -1054,6 +1313,7 @@ impl ComputerUseLinux {
             accessibility_tree: TreeNodes::new(Vec::new(), detail),
             accessibility_tree_raw_count,
             accessibility_tree_spill: None,
+            accessibility_tree_partial: false,
             tree_scoped,
             accessibility_tree_truncated,
             accessibility_error,
@@ -1064,14 +1324,16 @@ impl ComputerUseLinux {
         // The tree gets whatever the rest of the result leaves of the budget.
         let rest = serde_json::to_string(&output).map_or(0, |json| json.len());
         let mut accessibility_tree = TreeNodes::new(accessibility_tree, detail);
-        let (spill, note) = fit_tree(
+        let fit = fit_tree_capped(
             &self.tree_spiller,
             &mut accessibility_tree,
             tree_budget(rest),
+            max_tree_bytes,
         );
         output.accessibility_tree = accessibility_tree;
-        output.accessibility_tree_spill = spill;
-        if let Some(note) = note {
+        output.accessibility_tree_spill = fit.spill;
+        output.accessibility_tree_partial = fit.partial;
+        if let Some(note) = fit.note {
             output.message.push(' ');
             output.message.push_str(&note);
         }
@@ -1081,7 +1343,7 @@ impl ComputerUseLinux {
 
     #[tool(
         name = "screenshot",
-        description = "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; outside Hyprland background mode, a target without known bounds is refused, so pass full_screen=true there. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
+        description = "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; outside Hyprland background mode, a target without known bounds is refused, so pass full_screen=true there. Pass monitor (a 0-based index in reading order: rows of monitors top to bottom, each row left to right) instead to capture one monitor at its own resolution, so a wide multi-monitor span is not shrunk to fit max_width; the caption then adds monitor, monitor_count, monitor_x and monitor_y, the monitor's origin in full-desktop click coordinates. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1182,8 +1444,13 @@ impl ComputerUseLinux {
                 self.http_transport,
             )?;
         }
-        let _pipeline = crate::screenshot_impl::screenshot_pipeline_permit().await?;
         let target = params.window_target();
+        if params.monitor.is_some() && target.is_some() {
+            anyhow::bail!(
+                "screenshot takes a monitor or a window target, not both; pass monitor alone to capture one monitor"
+            );
+        }
+        let _pipeline = crate::screenshot_impl::screenshot_pipeline_permit().await?;
         if let (Some(target), false) = (target.as_ref(), params.full_screen.unwrap_or(false)) {
             if let Some(result) = self.hyprland_background_screenshot(target, &params).await {
                 return result;
@@ -1220,17 +1487,57 @@ impl ComputerUseLinux {
             None => None,
         };
 
-        let (capture, cropped) = match crop_window {
-            Some(window) => {
-                let (x, y, width, height) = self
-                    .window_crop_rect_for_capture(window, &raw_capture)
+        let monitor_crop = match params.monitor {
+            Some(index) => {
+                // Umbriel's portal fallback captures one output of several.
+                // Monitor rectangles scaled from the whole layout would crop
+                // an unrelated region of it, even where the two sizes happen
+                // to be in proportion.
+                if crate::windowing::backends::umbriel::is_umbriel_session() {
+                    let (width, height) = (raw_capture.width as i32, raw_capture.height as i32);
+                    let fit = tokio::task::spawn_blocking(move || {
+                        crate::abs_pointer::detect_placement(width, height)
+                    })
                     .await
-                    .context("targeted screenshot crop failed")?;
+                    .ok()
+                    .and_then(Result::ok);
+                    if let Some(reason) = fit.as_ref().and_then(partial_capture_monitor_refusal) {
+                        anyhow::bail!("monitor screenshot failed: {reason}");
+                    }
+                }
+                let rects = self
+                    .capture_monitor_rects((raw_capture.width, raw_capture.height))
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "monitor screenshot failed: the monitor layout of this capture is unknown; capture the full desktop instead"
+                        )
+                    })?;
+                let count = rects.len();
+                let rect =
+                    monitor_crop_rect(&rects, index, (raw_capture.width, raw_capture.height))
+                        .map_err(|error| anyhow::anyhow!("monitor screenshot failed: {error}"))?;
+                Some((index, count, rect))
+            }
+            None => None,
+        };
+
+        let crop_rect = match (crop_window, monitor_crop) {
+            (Some(window), _) => Some(
+                self.window_crop_rect_for_capture(window, &raw_capture)
+                    .await
+                    .context("targeted screenshot crop failed")?,
+            ),
+            (None, Some((_, _, rect))) => Some(rect),
+            (None, None) => None,
+        };
+        let (capture, cropped) = match crop_rect {
+            Some((x, y, width, height)) => {
                 let (raw_capture, bytes, width, height) =
                     crate::screenshot_impl::run_image_task(move || {
                         let (bytes, width, height) =
                             crop_png(&raw_capture.bytes, x, y, width, height).map_err(|error| {
-                                anyhow::anyhow!("targeted screenshot crop failed: {error}")
+                                anyhow::anyhow!("screenshot crop failed: {error}")
                             })?;
                         Ok((raw_capture, bytes, width, height))
                     })
@@ -1243,7 +1550,7 @@ impl ComputerUseLinux {
                         width,
                         height,
                     },
-                    true,
+                    crop_window.is_some(),
                 )
             }
             None => (raw_capture, false),
@@ -1271,6 +1578,12 @@ impl ComputerUseLinux {
             "cropped_to_window": cropped,
             "window_title": window_label,
         });
+        if let Some((index, count, (x, y, _, _))) = monitor_crop {
+            caption["monitor"] = serde_json::json!(index);
+            caption["monitor_count"] = serde_json::json!(count);
+            caption["monitor_x"] = serde_json::json!(x);
+            caption["monitor_y"] = serde_json::json!(y);
+        }
         if let Some(note) = off_screen_note {
             caption["window_off_screen"] = serde_json::json!(true);
             caption["off_screen_note"] = serde_json::json!(note);
@@ -1301,11 +1614,65 @@ impl ComputerUseLinux {
         {
             return Ok(false);
         }
+        self.ensure_abs_pointer_with(
+            crate::windowing::backends::umbriel::is_umbriel_session(),
+            raw_capture_size,
+            crate::abs_pointer::AbsPointer::create,
+        )
+        .await
+    }
+
+    /// `ensure_abs_pointer` past its route checks, with the capture and the
+    /// device creation passed in. `umbriel` is whether this is an Umbriel
+    /// session, where captures can come from routes that cover different
+    /// parts of the layout.
+    async fn ensure_abs_pointer_with<C, CFut, F>(
+        &self,
+        umbriel: bool,
+        capture: C,
+        create: F,
+    ) -> std::result::Result<bool, AbsPointerFailure>
+    where
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = Option<(u32, u32)>>,
+        F: FnOnce(i32, i32) -> Result<crate::abs_pointer::AbsPointer> + Send + 'static,
+    {
         let desktop_size = self.desktop_size.lock().ok().and_then(|guard| *guard);
+        // A capture of one output of several keeps its size when another
+        // output turns on or off, so the cached device is also checked
+        // against where the capture now sits in the layout. This reads the
+        // layout from the compositor, so it runs before the lock is taken;
+        // a failed read keeps the device. A capture that can no longer be
+        // placed drops the device, and the other pointer routes are tried.
+        let has_pointer = self.abs_pointer.lock().is_ok_and(|guard| guard.is_some());
+        let current_fit = match desktop_size {
+            Some((width, height)) if has_pointer && umbriel => {
+                tokio::task::spawn_blocking(move || {
+                    crate::abs_pointer::detect_placement(width as i32, height as i32)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            }
+            _ => None,
+        };
+        let current_placement = match current_fit {
+            Some(crate::abs_pointer::CaptureFit::Unsupported(_)) => {
+                if let Ok(mut guard) = self.abs_pointer.lock() {
+                    *guard = None;
+                }
+                return Ok(false);
+            }
+            Some(crate::abs_pointer::CaptureFit::Placed(placement)) => Some(Some(placement)),
+            Some(crate::abs_pointer::CaptureFit::WholeLayout) => Some(None),
+            None => None,
+        };
         let stale_size = match self.abs_pointer.lock() {
             Ok(mut guard) => match (guard.as_ref(), desktop_size) {
                 (Some(pointer), Some((width, height)))
-                    if !pointer.matches_dimensions(width as i32, height as i32) =>
+                    if !pointer.matches_dimensions(width as i32, height as i32)
+                        || current_placement
+                            .is_some_and(|placement| placement != pointer.placement()) =>
                 {
                     *guard = None;
                     Some((width, height))
@@ -1316,18 +1683,23 @@ impl ComputerUseLinux {
             Err(_) => return Ok(false),
         };
         // The cached size is the latest raw capture, the space the caller's
-        // coordinates come from, so a replacement needs no new capture.
-        let ((width, height), stale) = match stale_size {
-            Some(size) => (size, true),
-            None => {
-                let Ok(cap) = capture_screenshot_raw().await else {
+        // coordinates come from, so a replacement needs no new capture. On
+        // Umbriel a first device needs none either: a new capture could come
+        // from the other route and cover a different part of the layout than
+        // the one the point was mapped in. Creation checks where a capture
+        // of that size sits in the layout.
+        let ((width, height), stale) = match (stale_size, desktop_size) {
+            (Some(size), _) => (size, true),
+            (None, Some(size)) if umbriel => (size, false),
+            (None, _) => {
+                let Some((width, height)) = capture().await else {
                     return Ok(false);
                 };
-                self.cache_desktop_size(cap.width, cap.height);
-                ((cap.width, cap.height), false)
+                self.cache_desktop_size(width, height);
+                ((width, height), false)
             }
         };
-        self.create_abs_pointer_with(width, height, stale, crate::abs_pointer::AbsPointer::create)
+        self.create_abs_pointer_with(width, height, stale, create)
             .await
     }
 
@@ -1443,7 +1815,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "click",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. A plain left click on an element whose first AT-SPI action is click, press, or toggle invokes that action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics. Explicit x/y default to raw screenshot capture pixels; coordinate_space=\"atspi\" with element_index or a semantic selector maps a global AT-SPI screen point through the element's KWin window and output geometry on KDE Wayland. A window target is raised and focused first (on GNOME Wayland, raising needs the Shell extension); nothing is sent when focus cannot be verified. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. A plain left click on an element whose first AT-SPI action is click, press, or toggle invokes that action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics. Explicit x/y default to raw screenshot capture pixels; coordinate_space=\"atspi\" with element_index or a semantic selector maps a global AT-SPI screen point through the element's KWin window and output geometry on KDE Wayland. A window target is raised and focused first (on GNOME Wayland, raising needs the Shell extension); nothing is sent when focus cannot be verified. With delivery=\"background\", the point goes to the target window, in screenshot capture pixels or window-relative with relative=true, through a pointer of the server's own where the desktop has one, and the user's pointer stays where it is. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1457,13 +1829,92 @@ impl ComputerUseLinux {
     ) -> Result<CallToolResult, ErrorData> {
         let capture = params.capture.clone();
         let target = params.window_target();
-        let (Json(output), scope) = self.dispatch_click(params).await;
-        self.finish_action_output(output, &capture, target.as_ref(), TargetRaised::Yes, scope)
+        let background = params.delivery == Some(KeyboardDelivery::Background);
+        let (Json(output), scope, report) = self.dispatch_click(params).await;
+        let raised = background_target_raised(background, report.as_ref());
+        self.finish_background_output(output, &capture, target.as_ref(), raised, scope, report)
             .await
     }
 
-    async fn dispatch_click(&self, params: ClickParams) -> (Json<ActionOutput>, PostActionScope) {
+    async fn dispatch_click(
+        &self,
+        mut params: ClickParams,
+    ) -> (
+        Json<ActionOutput>,
+        PostActionScope,
+        Option<BackgroundReport>,
+    ) {
         let received = Some(serde_json::json!(params.clone()));
+        let mut report = None;
+        if params.delivery == Some(KeyboardDelivery::Background) {
+            let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+            let button = match params
+                .button
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                None | Some("left") => Some(crate::agent_seat::PointerButton::Left),
+                Some("right") => Some(crate::agent_seat::PointerButton::Right),
+                Some("middle") => Some(crate::agent_seat::PointerButton::Middle),
+                Some(_) => None,
+            };
+            let count = params.click_count.unwrap_or(1).clamp(1, 10);
+            let outcome = match button {
+                Some(button) => {
+                    self.background_pointer(
+                        "click",
+                        (params.x, params.y),
+                        params.relative == Some(true),
+                        params.window_target(),
+                        background_click_unsupported(&params),
+                        move |x, y| crate::agent_seat::PointerInput::Click {
+                            x,
+                            y,
+                            button,
+                            count,
+                        },
+                        received.clone(),
+                        input_guard,
+                    )
+                    .await
+                }
+                None => BackgroundOutcome::Unavailable {
+                    reason: "a background click uses the left, right or middle button".to_string(),
+                    fallback: FocusFallback::default(),
+                },
+            };
+            match outcome {
+                BackgroundOutcome::Done(output, route) => {
+                    return (
+                        Json(output),
+                        PostActionScope::default(),
+                        route.map(BackgroundReport::routed),
+                    )
+                }
+                BackgroundOutcome::Unavailable { reason, .. } => {
+                    // A stale snapshot is an error, not a missing route.
+                    if let Err(message) = self.check_element_snapshot(
+                        "click",
+                        params.snapshot_id.as_deref(),
+                        click_resolves_cached_element(&params),
+                    ) {
+                        return (
+                            Json(action_result("click", Err(message), received)),
+                            PostActionScope::default(),
+                            None,
+                        );
+                    }
+                    if let Some((output, notice)) =
+                        self.background_notice("click", &reason, received.clone())
+                    {
+                        return (Json(output), PostActionScope::default(), Some(notice));
+                    }
+                    params.delivery = None;
+                    report = Some(BackgroundReport::focused());
+                }
+            }
+        }
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         // Before the window is raised: a refused call changes nothing.
         match self.check_element_snapshot(
@@ -1475,6 +1926,7 @@ impl ComputerUseLinux {
                 self.dispatch_checked_click(params, received, input_guard)
                     .await,
                 scope,
+                report,
             ),
             Err(message) => (
                 Json(ActionOutput {
@@ -1485,6 +1937,7 @@ impl ComputerUseLinux {
                     received,
                 }),
                 PostActionScope::default(),
+                None,
             ),
         }
     }
@@ -2006,6 +2459,7 @@ impl ComputerUseLinux {
         self.action_tool_result(
             ActionToolOutput {
                 action: with_notes(output, notes),
+                background: None,
                 observation,
             },
             screenshot,
@@ -2169,7 +2623,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "scroll",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Scroll an element, window, or point in a direction by a number of pages (5 wheel notches per page). With a window target and no x/y/element_index, scrolls at the centre of the targeted window; with no point or target, at the current pointer. A window target is raised and focused first; nothing is sent when focus cannot be verified. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Scroll an element, window, or point in a direction by a number of pages (5 wheel notches per page). With a window target and no x/y/element_index, scrolls at the centre of the targeted window; with no point or target, at the current pointer. A window target is raised and focused first; nothing is sent when focus cannot be verified. With delivery=\"background\", the point goes to the target window, in screenshot capture pixels or window-relative with relative=true, through a pointer of the server's own where the desktop has one, and the user's pointer stays where it is. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2183,12 +2637,21 @@ impl ComputerUseLinux {
     ) -> Result<CallToolResult, ErrorData> {
         let capture = params.capture.clone();
         let target = params.window_target();
-        let (Json(output), scope) = self.dispatch_scroll(params).await;
-        self.finish_action_output(output, &capture, target.as_ref(), TargetRaised::Yes, scope)
+        let background = params.delivery == Some(KeyboardDelivery::Background);
+        let (Json(output), scope, report) = self.dispatch_scroll(params).await;
+        let raised = background_target_raised(background, report.as_ref());
+        self.finish_background_output(output, &capture, target.as_ref(), raised, scope, report)
             .await
     }
 
-    async fn dispatch_scroll(&self, params: ScrollParams) -> (Json<ActionOutput>, PostActionScope) {
+    async fn dispatch_scroll(
+        &self,
+        mut params: ScrollParams,
+    ) -> (
+        Json<ActionOutput>,
+        PostActionScope,
+        Option<BackgroundReport>,
+    ) {
         let received = Some(serde_json::json!(params.clone()));
         let refused = |message| {
             (
@@ -2200,12 +2663,62 @@ impl ComputerUseLinux {
                     received: received.clone(),
                 }),
                 PostActionScope::default(),
+                None,
             )
         };
         let units = match scroll_units(params.pages) {
             Ok(units) => units,
             Err(message) => return refused(message),
         };
+        let mut report = None;
+        if params.delivery == Some(KeyboardDelivery::Background) {
+            let (dx, dy) = match params.direction.to_ascii_lowercase().as_str() {
+                "up" => (0, -units),
+                "down" => (0, units),
+                "left" => (-units, 0),
+                "right" => (units, 0),
+                _ => return refused("direction must be up, down, left or right".to_string()),
+            };
+            let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+            let outcome = self
+                .background_pointer(
+                    "scroll",
+                    (params.x, params.y),
+                    params.relative == Some(true),
+                    params.window_target(),
+                    params.element_index.is_some().then_some("an element"),
+                    move |x, y| crate::agent_seat::PointerInput::Scroll { x, y, dx, dy },
+                    received.clone(),
+                    input_guard,
+                )
+                .await;
+            match outcome {
+                BackgroundOutcome::Done(output, route) => {
+                    return (
+                        Json(output),
+                        PostActionScope::default(),
+                        route.map(BackgroundReport::routed),
+                    )
+                }
+                BackgroundOutcome::Unavailable { reason, .. } => {
+                    // A stale snapshot is an error, not a missing route.
+                    if let Err(message) = self.check_element_snapshot(
+                        "scroll",
+                        params.snapshot_id.as_deref(),
+                        scroll_resolves_cached_element(&params),
+                    ) {
+                        return refused(message);
+                    }
+                    if let Some((output, notice)) =
+                        self.background_notice("scroll", &reason, received.clone())
+                    {
+                        return (Json(output), PostActionScope::default(), Some(notice));
+                    }
+                    params.delivery = None;
+                    report = Some(BackgroundReport::focused());
+                }
+            }
+        }
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         match self.check_element_snapshot(
             "scroll",
@@ -2216,6 +2729,7 @@ impl ComputerUseLinux {
                 self.dispatch_checked_scroll(params, units, received.clone(), input_guard)
                     .await,
                 scope,
+                report,
             ),
             Err(message) => refused(message),
         }
@@ -2663,7 +3177,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "drag",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Drag with the left button from one point to another in screenshot capture pixels. Takes no window target or relative coordinates. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Drag with the left button from one point to another in screenshot capture pixels. Takes no relative coordinates; a window target matters only with delivery=\"background\", which on GNOME and KDE Plasma Wayland drags with a virtual pen inside that window and leaves the user's pointer where it is (elsewhere the first such call returns a one-time notice, then later calls drag through the user's pointer). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2676,13 +3190,66 @@ impl ComputerUseLinux {
         Parameters(params): Parameters<DragParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let capture = params.capture.clone();
-        let Json(output) = self.dispatch_drag(params).await;
-        self.finish_action_output(
+        let target = params.window_target();
+        let background = params.delivery == Some(KeyboardDelivery::Background);
+        if !background {
+            let Json(output) = self.dispatch_drag(params).await;
+            return self
+                .finish_action_output(
+                    output,
+                    &capture,
+                    None,
+                    TargetRaised::Yes,
+                    PostActionScope::default(),
+                )
+                .await;
+        }
+        let received = Some(serde_json::json!(params.clone()));
+        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let outcome = match crate::virtual_pen::availability() {
+            Ok(desktop) => {
+                self.background_pen(
+                    desktop,
+                    "drag",
+                    PenRequest::Drag {
+                        start: (params.start_x, params.start_y),
+                        end: (params.end_x, params.end_y),
+                    },
+                    false,
+                    target.clone(),
+                    received.clone(),
+                    input_guard,
+                )
+                .await
+            }
+            Err(reason) => {
+                drop(input_guard);
+                BackgroundOutcome::Unavailable {
+                    reason: format!("a background drag goes through the virtual pen, and {reason}"),
+                    fallback: FocusFallback::default(),
+                }
+            }
+        };
+        let (output, report) = match outcome {
+            BackgroundOutcome::Done(output, route) => (output, route.map(BackgroundReport::routed)),
+            BackgroundOutcome::Unavailable { reason, .. } => {
+                match self.background_notice("drag", &reason, received) {
+                    Some((output, notice)) => (output, Some(notice)),
+                    None => {
+                        let Json(output) = self.dispatch_drag(params).await;
+                        (output, Some(BackgroundReport::focused()))
+                    }
+                }
+            }
+        };
+        // Neither the pen nor a focused drag raises the target.
+        self.finish_background_output(
             output,
             &capture,
-            None,
-            TargetRaised::Yes,
+            target.as_ref(),
+            TargetRaised::No,
             PostActionScope::default(),
+            report,
         )
         .await
     }
@@ -2911,7 +3478,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "press_key",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors), chords go through wtype instead. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma every key in a portal chord is a physical keycode. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, kp_enter (keypad Enter), escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors) or CreateSession fails before any consent dialog, chords go through wtype instead; a request the user cancels in the portal dialog is never replayed. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma every key in a portal chord is a physical keycode. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. On an element, only keys that mean an action map (Enter or space on a button or menu item, space on a check box, radio button or toggle, Enter on a link or a single-line field with an activate action); others have no route there. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2925,16 +3492,134 @@ impl ComputerUseLinux {
     ) -> Result<CallToolResult, ErrorData> {
         let capture = params.capture.clone();
         let target = params.window_target();
-        let Json(output) = self.dispatch_press_key(params).await;
-        let raised = keyboard_target_raised(&target);
-        self.finish_action_output(
+        let (output, raised, report, shown) = match params.background.background() {
+            Ok(false) => {
+                let raised = keyboard_target_raised(&target);
+                (
+                    self.dispatch_press_key(params).await.0,
+                    raised,
+                    None,
+                    target,
+                )
+            }
+            Err(message) => {
+                let received = Some(serde_json::json!(params.clone()));
+                (
+                    action_result("press_key", Err(message), received),
+                    TargetRaised::No,
+                    None,
+                    target,
+                )
+            }
+            Ok(true) => {
+                let received = Some(serde_json::json!(params.clone()));
+                match self
+                    .dispatch_background_keyboard(
+                        BackgroundInput::Key(&params.key),
+                        &target,
+                        &params.background,
+                        received.clone(),
+                    )
+                    .await
+                {
+                    BackgroundOutcome::Done(output, route) => (
+                        output,
+                        TargetRaised::No,
+                        route.map(BackgroundReport::routed),
+                        target,
+                    ),
+                    BackgroundOutcome::Unavailable { reason, fallback } => {
+                        if let Some((output, notice)) =
+                            self.background_notice("press_key", &reason, received.clone())
+                        {
+                            (output, TargetRaised::No, Some(notice), target)
+                        } else if let Err(message) = self.focus_fallback_element(&fallback).await {
+                            (
+                                action_result("press_key", Err(message), received),
+                                TargetRaised::No,
+                                Some(BackgroundReport::focused()),
+                                target,
+                            )
+                        } else {
+                            let mut focused = PressKeyParams {
+                                background: BackgroundKeyboardParams::default(),
+                                ..params.clone()
+                            };
+                            focused.set_window_target(&fallback.target);
+                            let raised = keyboard_target_raised(&fallback.target);
+                            let Json(mut output) = self.dispatch_press_key(focused).await;
+                            output.received = received;
+                            (
+                                output,
+                                raised,
+                                Some(BackgroundReport::focused()),
+                                fallback.target,
+                            )
+                        }
+                    }
+                }
+            }
+        };
+        self.finish_background_output(
             output,
             &capture,
-            Some(&target),
+            Some(&shown),
             raised,
             PostActionScope::default(),
+            report,
         )
         .await
+    }
+
+    /// The wtype half of `press_key`. The route chosen up front and the
+    /// replay of a chord whose portal session could not start both end here;
+    /// `portal_failure` names that failure in a successful result.
+    async fn press_key_through_wtype(
+        &self,
+        key: &str,
+        input_guard: InputOperationGuard,
+        received: Option<serde_json::Value>,
+        focus: Option<WindowFocusResult>,
+        portal_failure: Option<String>,
+    ) -> Json<ActionOutput> {
+        let Some(args) = wtype_key_args(key) else {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "press_key".to_string(),
+                message: "Unsupported key. Use names like Enter, Escape, Tab, ArrowLeft, Super, Ctrl+L, or a single US keyboard letter/digit.".to_string(),
+                received,
+            });
+        };
+        let (input_guard, result) =
+            run_cancellation_safe_input(input_guard, async move { run_wtype_key(&args).await })
+                .await;
+        let _input_guard = input_guard;
+        let output = match result {
+            Ok(()) => {
+                let mut output = successful_action_with_focus(
+                    "press_key",
+                    "Action sent through wtype (Wayland virtual-keyboard protocol).",
+                    received,
+                    focus.clone(),
+                );
+                if let Some(failure) = portal_failure {
+                    output.message = format!(
+                        "{} The remote desktop portal did not send it: {failure}.",
+                        output.message
+                    );
+                }
+                output
+            }
+            Err(error) => {
+                action_result_with_focus("press_key", Err(error), received, focus.clone())
+            }
+        };
+        if output.ok && focus.is_some() {
+            let notes = self.input_landing_notes(focus.as_ref(), false).await;
+            return Json(with_notes(output, notes));
+        }
+        Json(output)
     }
 
     async fn dispatch_press_key(&self, params: PressKeyParams) -> Json<ActionOutput> {
@@ -3002,35 +3687,9 @@ impl ComputerUseLinux {
 
         let route = self.chord_route().await;
         if route == ChordRoute::Wtype {
-            let Some(args) = wtype_key_args(&params.key) else {
-                return Json(ActionOutput {
-                    ok: false,
-                    implemented: true,
-                    action: "press_key".to_string(),
-                    message: "Unsupported key. Use names like Enter, Escape, Tab, ArrowLeft, Super, Ctrl+L, or a single US keyboard letter/digit.".to_string(),
-                    received,
-                });
-            };
-            let (input_guard, result) =
-                run_cancellation_safe_input(input_guard, async move { run_wtype_key(&args).await })
-                    .await;
-            let _input_guard = input_guard;
-            let output = match result {
-                Ok(()) => successful_action_with_focus(
-                    "press_key",
-                    "Action sent through wtype (Wayland virtual-keyboard protocol).",
-                    received,
-                    focus.clone(),
-                ),
-                Err(error) => {
-                    action_result_with_focus("press_key", Err(error), received, focus.clone())
-                }
-            };
-            if output.ok && focus.is_some() {
-                let notes = self.input_landing_notes(focus.as_ref(), false).await;
-                return Json(with_notes(output, notes));
-            }
-            return Json(output);
+            return self
+                .press_key_through_wtype(&params.key, input_guard, received, focus, None)
+                .await;
         }
         if route == ChordRoute::Portal {
             let portal_target = match self
@@ -3094,7 +3753,38 @@ impl ComputerUseLinux {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => return Json(portal_start_error("press_key", error, received)),
+                Err(error) => {
+                    // A portal that answers CreateSession with code 2 serves no
+                    // RemoteDesktop session (as on niri) and reads as absent; a
+                    // cancellation, or a failure after a consent dialog, is final.
+                    let refusal = error.downcast_ref::<PortalRefusal>().copied();
+                    let pinned = env_flag_enabled("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD");
+                    if wtype_replays_failed_portal_chord(
+                        refusal,
+                        pinned,
+                        self.should_prefer_wtype_keyboard(),
+                    ) {
+                        // The target is verified again, as the portal path does
+                        // after consent, so the chord lands on the same window.
+                        let focus = match self.focus_target_for_input(&portal_target).await {
+                            Ok(focus) => focus,
+                            Err(message) => {
+                                return Json(action_result("press_key", Err(message), received))
+                            }
+                        };
+                        let failure = format!("{error:#}");
+                        return self
+                            .press_key_through_wtype(
+                                &params.key,
+                                input_guard,
+                                received,
+                                focus,
+                                Some(failure),
+                            )
+                            .await;
+                    }
+                    return Json(portal_start_error("press_key", error, received));
+                }
             }
         }
         let Some(key_events) = key_sequence(&params.key) else {
@@ -3175,7 +3865,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "type_text",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Type literal text using keyboard input, optionally after focusing a target window or terminal selector. Keyboard success confirms dispatch, not field-content verification; re-observe the target before retrying. On GNOME, when a configured keyboard layout group cannot type a character of the text, the text goes into the focused editable field of the verified target window through AT-SPI EditableText instead: inserted at the caret, replacing a selection, and reported as ok only when the field reads it back with the rest unchanged. Password fields, text with a newline, tab or other control character, and focus outside an editable field of that active window keep the refusal. X11 xdotool can silently substitute symbols under non-US or changing XKB layouts; inspect the text before pressing Enter or submitting it. The wtype backend rejects NUL and text over 131071 UTF-8 bytes before focus or indicators. On Hyprland, confirmed password fields are rejected, and ambiguous fields and terminals use private stdin for at most 100 Unicode characters per call. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Type literal text using keyboard input, optionally after focusing a target window or terminal selector. Keyboard success confirms dispatch, not field-content verification; re-observe the target before retrying. On GNOME, when a configured keyboard layout group cannot type a character of the text, the text goes into the focused editable field of the verified target window through AT-SPI EditableText instead: inserted at the caret, replacing a selection, and reported as ok only when the field reads it back with the rest unchanged. Password fields, text with a newline, tab or other control character, and focus outside an editable field of that active window keep the refusal. Pass paste_fallback=true on GNOME Wayland to try AT-SPI first and use portal clipboard paste when no AT-SPI edit is possible; every offered clipboard MIME type is restored, a newer owner is left unchanged, and paste success confirms dispatch only. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. Into a named element the text goes in at its caret (or end) and must read back; a password field is filled unverified. X11 xdotool can silently substitute symbols under non-US or changing XKB layouts; inspect the text before pressing Enter or submitting it. The wtype backend rejects NUL and text over 131071 UTF-8 bytes before focus or indicators. On Hyprland, confirmed password fields are rejected, and ambiguous fields and terminals use private stdin for at most 100 Unicode characters per call. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3189,40 +3879,116 @@ impl ComputerUseLinux {
     ) -> Result<CallToolResult, ErrorData> {
         let capture = params.capture.clone();
         let target = params.window_target();
+        let (output, raised, report, shown) = match params.background.background() {
+            Ok(false) => {
+                let raised = keyboard_target_raised(&target);
+                (self.focused_type_text(params).await, raised, None, target)
+            }
+            Err(message) => {
+                let received = Some(serde_json::json!(params.clone()));
+                (
+                    action_result("type_text", Err(message), received),
+                    TargetRaised::No,
+                    None,
+                    target,
+                )
+            }
+            Ok(true) => {
+                let received = Some(serde_json::json!(params.clone()));
+                match self
+                    .dispatch_background_keyboard(
+                        BackgroundInput::Text(&params.text),
+                        &target,
+                        &params.background,
+                        received.clone(),
+                    )
+                    .await
+                {
+                    BackgroundOutcome::Done(output, route) => (
+                        output,
+                        TargetRaised::No,
+                        route.map(BackgroundReport::routed),
+                        target,
+                    ),
+                    BackgroundOutcome::Unavailable { reason, fallback } => {
+                        if let Some((output, notice)) =
+                            self.background_notice("type_text", &reason, received.clone())
+                        {
+                            (output, TargetRaised::No, Some(notice), target)
+                        } else if let Err(message) = self.focus_fallback_element(&fallback).await {
+                            (
+                                action_result("type_text", Err(message), received),
+                                TargetRaised::No,
+                                Some(BackgroundReport::focused()),
+                                target,
+                            )
+                        } else {
+                            let mut focused = TypeTextParams {
+                                background: BackgroundKeyboardParams::default(),
+                                ..params.clone()
+                            };
+                            focused.set_window_target(&fallback.target);
+                            let raised = keyboard_target_raised(&fallback.target);
+                            let mut output = self.focused_type_text(focused).await;
+                            output.received = received;
+                            (
+                                output,
+                                raised,
+                                Some(BackgroundReport::focused()),
+                                fallback.target,
+                            )
+                        }
+                    }
+                }
+            }
+        };
+        self.finish_background_output(
+            output,
+            &capture,
+            Some(&shown),
+            raised,
+            PostActionScope::default(),
+            report,
+        )
+        .await
+    }
+
+    /// type_text through the user's keyboard focus.
+    async fn focused_type_text(&self, params: TypeTextParams) -> ActionOutput {
         let Json(mut output) = self.dispatch_type_text(params).await;
         if output.ok && !output.message.starts_with(TYPE_TEXT_ATSPI_ROUTE) {
             output.message.push_str(
                 " Field contents were not verified; re-observe the target before retrying.",
             );
         }
-        let raised = keyboard_target_raised(&target);
-        self.finish_action_output(
-            output,
-            &capture,
-            Some(&target),
-            raised,
-            PostActionScope::default(),
-        )
-        .await
+        output
     }
 
     /// GNOME's portal route refused the text because a layout group lacks a
-    /// character. Insert it into the target's focused field through AT-SPI
-    /// EditableText instead, and succeed only when the field reads it back.
-    /// Every other case keeps the portal refusal.
+    /// character, or the caller opted into `paste_fallback`. Insert it into
+    /// the target's focused field through AT-SPI EditableText first, and
+    /// succeed only when the field reads it back. When `paste_fallback` is
+    /// set and no AT-SPI edit was attempted, fall back to portal clipboard
+    /// paste. Every other case keeps the refusal.
+    #[allow(clippy::too_many_arguments)]
     async fn type_text_through_atspi(
         &self,
         text: &str,
         portal_target: &WindowTarget,
-        missing: crate::keyboard_keymap::MissingLayoutKeysym,
+        missing: Option<crate::keyboard_keymap::MissingLayoutKeysym>,
         refusal: String,
         received: Option<serde_json::Value>,
         input_guard: InputOperationGuard,
+        paste_fallback: bool,
     ) -> ActionOutput {
         if let Some(key) = key_press_character(text) {
             return action_result(
                 "type_text",
-                Err(type_text_control_character_refusal(&refusal, key)),
+                Err(type_text_control_character_refusal_for_fallbacks(
+                    &refusal,
+                    key,
+                    paste_fallback,
+                )),
                 received,
             );
         }
@@ -3245,19 +4011,27 @@ impl ComputerUseLinux {
         });
         let title = window.and_then(|window| window.title.clone());
         let Some(pid) = window.and_then(|window| window.pid) else {
-            return action_result_with_focus(
-                "type_text",
-                Err(format!(
-                    "{refusal} No AT-SPI text fallback: the target window has no process id to find its focused field."
-                )),
-                received,
-                focus,
+            let reason = format!(
+                "{refusal} No AT-SPI text fallback: the target window has no process id to find its focused field."
             );
+            if paste_fallback {
+                return self
+                    .type_text_through_gnome_clipboard(
+                        text,
+                        portal_target,
+                        focus,
+                        received,
+                        input_guard,
+                        reason,
+                    )
+                    .await;
+            }
+            return action_result_with_focus("type_text", Err(reason), received, focus);
         };
         // A selection replace is DeleteText then InsertText. Finish both even
         // if this call is cancelled, and hold the input lock until they end.
         let owned_text = text.to_string();
-        let (_guard, insert) = run_cancellation_safe_guarded(input_guard, async move {
+        let (input_guard, insert) = run_cancellation_safe_guarded(input_guard, async move {
             crate::atspi_tree::insert_text_at_focus(pid, title.as_deref(), &owned_text).await
         })
         .await;
@@ -3267,6 +4041,22 @@ impl ComputerUseLinux {
                 may_have_changed: true,
             })
         });
+        let can_fallback_to_clipboard =
+            paste_fallback && gnome_clipboard::atspi_outcome_allows_clipboard_fallback(&insert);
+        if can_fallback_to_clipboard {
+            let refusal = type_text_atspi_result(&refusal, missing, text, insert)
+                .expect_err("a no-edit AT-SPI outcome is an error");
+            return self
+                .type_text_through_gnome_clipboard(
+                    text,
+                    portal_target,
+                    focus,
+                    received,
+                    input_guard.expect("AT-SPI completion returned its input guard"),
+                    refusal,
+                )
+                .await;
+        }
         match type_text_atspi_result(&refusal, missing, text, insert) {
             Ok(message) => successful_action_with_focus("type_text", &message, received, focus),
             Err(message) => action_result_with_focus("type_text", Err(message), received, focus),
@@ -3442,6 +4232,37 @@ impl ComputerUseLinux {
                 Err(error) => return Json(portal_start_error("type_text", error, received)),
             }
         }
+        if params.paste_fallback
+            && self.is_gnome_wayland_session()
+            && self.should_prefer_portal_text_backend()
+        {
+            let portal_target = match self
+                .portal_keyboard_target(&window_target, focus.as_ref())
+                .await
+            {
+                Ok(target) => target,
+                Err(error) => {
+                    return Json(action_result_with_focus(
+                        "type_text",
+                        Err(format!("{error:#}")),
+                        received,
+                        focus,
+                    ))
+                }
+            };
+            return Json(
+                self.type_text_through_atspi(
+                    &params.text,
+                    &portal_target,
+                    None,
+                    "Literal text was not sent through GNOME portal keysyms.".to_string(),
+                    received,
+                    input_guard,
+                    true,
+                )
+                .await,
+            );
+        }
         if self.should_prefer_portal_text_backend() {
             let mut focus = focus;
             let mut layout_refusal = None;
@@ -3450,11 +4271,12 @@ impl ComputerUseLinux {
                     .portal_keyboard_target(&window_target, focus.as_ref())
                     .await
                     .map_err(|error| format!("{error:#}"))?;
-                let keysyms = keysyms_for_text(&params.text)
+                let text = fold_crlf(&params.text);
+                let keysyms = keysyms_for_text(&text)
                     .map_err(|error| format!("Literal text was not sent: {error:#}"))?;
                 if self.is_gnome_wayland_session() {
                     if let Err(error) =
-                        crate::keyboard_keymap::validate_gnome_text(&params.text, &keysyms).await
+                        crate::keyboard_keymap::validate_gnome_text(&text, &keysyms).await
                     {
                         let message = format!("Literal text was not sent: {error:#}");
                         if let Some(missing) = atspi_fallback_trigger(&error) {
@@ -3484,10 +4306,11 @@ impl ComputerUseLinux {
                     self.type_text_through_atspi(
                         &params.text,
                         &portal_target,
-                        missing,
+                        Some(missing),
                         refusal,
                         received,
                         input_guard,
+                        params.paste_fallback,
                     )
                     .await,
                 );
@@ -3655,19 +4478,91 @@ impl ComputerUseLinux {
         self.finish_window_geometry_output(output, &capture, &target)
             .await
     }
+
+    #[tool(
+        name = "run_batch",
+        description = "Execute an ordered sequence of desktop actions (click, type_text, press_key, set_value, scroll, drag, activate_window, get_app_state, screenshot, or sleep_ms) strictly sequentially in a single tool call. Keeps the AT-SPI snapshot_id cache warm and propagates snapshot_id across steps by default. Stops on the first error unless stop_on_error=false, and returns compact step results plus up to the last 2 captured screenshots.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn run_batch(
+        &self,
+        Parameters(params): Parameters<crate::repl::RunBatchParams>,
+    ) -> CallToolResult {
+        crate::repl::execute_batch(self, params).await
+    }
+
+    #[tool(
+        name = "js",
+        description = "Run JavaScript in a persistent desktop REPL worker (opt-in on stdio via COMPUTER_USE_LINUX_ENABLE_REPL=1 or COMPUTER_USE_LINUX_REPL_ONLY=1; disabled over HTTP). Executes multi-step workflows, AT-SPI tree filtering, waitFor loops, form filling, and post-action verification in a single turn. Not a sandbox: enabling it lets the model run code as the server user, the same trust as run_shell. The Node.js worker starts with an empty environment, string code generation refused, and Node's permission flag when available; these are defence in depth, not a security boundary. Supports top-level await, return, console.log, sleep(ms), viewImage(shot), persistent bindings across turns, and the `desktop` (alias `cua`) handle DSL: `const win = await desktop.window(titleOrApp)` returns a WindowHandle with `win.focus()`, `win.state()`, `win.summary()`, `win.find(matcher)` (returns ElementHandle with `.click()`, `.doubleClick()`, `.rightClick()`, `.setValue(v)`, `.type(t)`, `.press(k)`), `win.findAll(matcher)`, `win.waitFor(matcher)`, `win.click(targetOrX, y?)` (explicit x/y default to relative=true window coordinates; divide image pixels by shot.scale if scaled), `win.clickAll(targets, opts?)`, `win.fillForm(fields)`, `win.type(text)`, `win.press(key)`, `win.hotkey(['Ctrl','L'])`, `win.scroll(dir, pages)` (x/y also default to relative=true), `win.drag(x1,y1,x2,y2)` (full-capture coordinates), `win.screenshot()`. Top-level `desktop.getState()`, `desktop.windows()`, `desktop.focused()`, `desktop.setupAccessibility()`, `desktop.setupWindowTargeting()`, `desktop.click(x, y)` (full-capture coordinates), `desktop.doubleClick(...)`, `desktop.rightClick(...)`, `desktop.hotkey(...)`, `desktop.screenshot()`, `desktop.help()`, and `desktop.clearImages()` are also available. Captured screenshots (up to the last 2) return natively as MCP image blocks.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn js(
+        &self,
+        Parameters(params): Parameters<crate::repl::JsEvalParams>,
+    ) -> CallToolResult {
+        self.repl.eval(self, params).await
+    }
+
+    #[tool(
+        name = "js_reset",
+        description = "Reset the persistent desktop JavaScript REPL session (opt-in via COMPUTER_USE_LINUX_ENABLE_REPL=1 or COMPUTER_USE_LINUX_REPL_ONLY=1), clearing all in-memory JS variables and restarting the worker on the next `js` call.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn js_reset(&self) -> Json<crate::repl::JsResetOutput> {
+        let restarted = self.repl.reset().await;
+        Json(crate::repl::JsResetOutput {
+            ok: true,
+            reset: true,
+            worker_was_running: restarted,
+        })
+    }
 }
 
-#[tool_handler(
-    router = self.mcp_tool_router(),
-    name = "computer-use-linux",
-    // NOTE: keep in lockstep with Cargo.toml + package.json on every release.
-    // The rmcp tool_handler macro only accepts a string literal here, so this
-    // can't be env!("CARGO_PKG_VERSION"); the MCP safety check (CI) fails the
-    // build if it drifts from the Cargo version.
-    version = "0.7.53",
-    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If readiness reports can_query_windows or can_focus_windows false on GNOME, call setup_window_targeting to install the GNOME Shell extension, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend captures size-bounded screenshots (pixelflux when configured, GNOME Shell, the XDG portal, native X11, gnome-screenshot; grim in Hyprland background mode), reads AT-SPI trees with action/value metadata, invokes native AT-SPI actions, sets AT-SPI values or editable text, lists and focuses compositor windows through registered Linux window backends when the session permits it, and attaches best-effort terminal tty/process metadata to terminal windows. Click, scroll and drag try pixelflux when configured, xdotool on native X11, the uinput pointer, the RemoteDesktop portal (an open portal session, or when ydotool is absent, on COSMIC, or when forced), then ydotool outside Wayland. On Wayland a point never goes through ydotool: without uinput or the portal a coordinate action is refused; a coordinate scroll sends the move and the wheel through the uinput pointer, and an untargeted scroll sends the wheel through ydotool, or the portal without its daemon. The uinput pointer is sized to the latest full screenshot; take a new one after the desktop size changes. type_text sends literal text through pixelflux when configured (an unreachable pixelflux falls through), KDE clipboard paste on Plasma Wayland (raw ydotool when Klipper cannot be read), wtype on compatible Wayland compositors, portal keysyms on other Wayland sessions, or xdotool on X11. Portal text startup or conversion failures return an error without replaying through ydotool. GNOME preflights the complete text against every configured keyboard layout group because the background reader cannot establish the active group; rejected text goes into the target's focused editable field through AT-SPI EditableText and must read back, and otherwise can use set_value on an editable field. Raw ydotool text is limited to printable ASCII, tab and newline, uses US physical key positions, and requires checking the resulting field contents under the active layout. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Mutating tools (click, type_text, press_key, scroll, drag, perform_action, set_value, activate_window, move_window, resize_window) accept optional screenshot_after (true, \"screen\", or \"window\") with format/quality/scale/max_width/max_height/max_bytes, optional screenshot_file_path (an absolute path to a new file, stdio only, refused over HTTP) to save the screenshot there instead of returning image content, and optional include_tree=true to return post-action observation in the same tool call. A failed action returns no observation, except set_value with verified=false. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. Pass that result's snapshot_id with the index or selector: each get_app_state or include_tree tree replaces the cached one, and a call naming a replaced snapshot is refused before any input. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable); type_text also warns when a concrete non-terminal focus is not editable. Exact window focus alone does not suppress a missing-focus warning; only a complete scoped tree containing window/menu chrome without content makes it informational. Terminals accept keyboard input without an EditableText interface. On Hyprland, wtype passes classified nonsecret text as one literal argument after -- to avoid stdin keymap-refresh corruption; that text is visible in process arguments, so confirmed password fields are rejected (use set_value), and terminals and ambiguous fields, with or without AT-SPI, use private stdin for at most 100 Unicode characters per call (split larger input or expose accessibility). Input classification has its own 1500 ms budget, independent of the 250 ms cosmetic indicator timeout. Other compatible compositors retain stdin. The wtype path rejects NUL and more than 131071 UTF-8 bytes before focus or indicators. X11 xdotool can silently substitute symbols under non-US XKB layouts (reported with br/ABNT2) or changing keymap state; inspect the text before pressing Enter or submitting it. A successful type_text result through a keyboard backend confirms dispatch only and leaves field contents unverified; only the GNOME AT-SPI fallback reads the field back. Re-observe the target before retrying. Screenshot, keyboard and move/resize results warn when the target window is partly or fully off-screen; click, scroll and drag results warn when a coordinate is off the screenshot or between monitors (not through pixelflux, and not for KWin element clicks, which KWin maps onto an output). move_window and resize_window, which bring a window back on-screen, work only through the GNOME Shell extension or X11/EWMH (wmctrl). scroll accepts the same window targeting and relative coordinates as click; on both, a window target is raised and focused first, and nothing is sent when focus cannot be verified. get_app_state returns a compact readiness block and compact tree nodes (null, empty and default fields left out, actions listed by name) by default; pass verbose=true for the full diagnostics dump and full nodes. Pass interactive_only=true to get only nodes with an action, editable text or a value, plus headings, status/live regions, windows and dialogs; containers are collapsed and element_index values match the full tree. A title or window_id target narrows an app that exposes several windows under one AT-SPI application root (Chromium) to that window's subtree, keeping the app's popups and dialogs. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, read, or time budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 10000 and 64), not by lowering max_nodes. A compacted tree too large to return inline comes back as its leading nodes plus accessibility_tree_spill.path, a private JSON file with the whole tree and the same element_index values; search that file instead of requesting the tree again, or page through it with get_tree_page when files are not readable. Electron apps with only window/menu chrome may need --force-renderer-accessibility to expose renderer content."
-)]
+const DEFAULT_SERVER_INSTRUCTIONS_BODY: &str = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If readiness reports can_query_windows or can_focus_windows false on GNOME, call setup_window_targeting to install the GNOME Shell extension, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend captures size-bounded screenshots (pixelflux when configured, grim where the compositor implements wlr-screencopy, GNOME Shell, the XDG portal, native X11, gnome-screenshot), reads AT-SPI trees with action/value metadata, invokes native AT-SPI actions, sets AT-SPI values or editable text, lists and focuses compositor windows through registered Linux window backends when the session permits it, and attaches best-effort terminal tty/process metadata to terminal windows. Click, scroll and drag try pixelflux when configured, xdotool on native X11, the uinput pointer, the RemoteDesktop portal (an open portal session, or when ydotool is absent, on COSMIC, or when forced), then ydotool outside Wayland. On Wayland a point never goes through ydotool: without uinput or the portal a coordinate action is refused; a coordinate scroll sends the move and the wheel through the uinput pointer, and an untargeted scroll sends the wheel through ydotool, or the portal without its daemon. The uinput pointer is sized to the latest full screenshot; take a new one after the desktop size changes. type_text sends literal text through pixelflux when configured (an unreachable pixelflux falls through), KDE clipboard paste on Plasma Wayland (raw ydotool when Klipper cannot be read), wtype on compatible Wayland compositors, portal keysyms on other Wayland sessions, or xdotool on X11. Portal text startup or conversion failures return an error without replaying through ydotool. GNOME preflights the complete text against every configured keyboard layout group because the background reader cannot establish the active group; rejected text goes into the target's focused editable field through AT-SPI EditableText and must read back, and otherwise can use set_value on an editable field. With paste_fallback, GNOME tries AT-SPI first and uses portal clipboard paste when no AT-SPI edit is possible, restoring every offered clipboard MIME type and leaving any newer owner unchanged; paste success confirms dispatch only. Raw ydotool text is limited to printable ASCII, tab and newline, uses US physical key positions, and requires checking the resulting field contents under the active layout. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Mutating tools (click, type_text, press_key, scroll, drag, perform_action, set_value, activate_window, move_window, resize_window) accept optional screenshot_after (true, \"screen\", or \"window\") with format/quality/scale/max_width/max_height/max_bytes, optional screenshot_file_path (an absolute path to a new file, stdio only, refused over HTTP) to save the screenshot there instead of returning image content, and optional include_tree=true to return post-action observation in the same tool call. A failed action returns no observation, except set_value with verified=false. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. Pass that result's snapshot_id with the index or selector: each get_app_state or include_tree tree replaces the cached one, and a call naming a replaced snapshot is refused before any input. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable); type_text also warns when a concrete non-terminal focus is not editable. Exact window focus alone does not suppress a missing-focus warning; only a complete scoped tree containing window/menu chrome without content makes it informational. Terminals accept keyboard input without an EditableText interface. On Hyprland, wtype passes classified nonsecret text as one literal argument after -- to avoid stdin keymap-refresh corruption; that text is visible in process arguments, so confirmed password fields are rejected (use set_value), and terminals and ambiguous fields, with or without AT-SPI, use private stdin for at most 100 Unicode characters per call (split larger input or expose accessibility). Input classification has its own 1500 ms budget, independent of the 250 ms cosmetic indicator timeout. Other compatible compositors retain stdin. The wtype path rejects NUL and more than 131071 UTF-8 bytes before focus or indicators. X11 xdotool can silently substitute symbols under non-US XKB layouts (reported with br/ABNT2) or changing keymap state; inspect the text before pressing Enter or submitting it. A successful type_text result through a keyboard backend confirms dispatch only and leaves field contents unverified; only the GNOME AT-SPI fallback reads the field back. Re-observe the target before retrying. Screenshot, keyboard and move/resize results warn when the target window is partly or fully off-screen; click, scroll and drag results warn when a coordinate is off the screenshot or between monitors (not through pixelflux, and not for KWin element clicks, which KWin maps onto an output). move_window and resize_window, which bring a window back on-screen, work only through the GNOME Shell extension or X11/EWMH (wmctrl). scroll accepts the same window targeting and relative coordinates as click; on both, a window target is raised and focused first, and nothing is sent when focus cannot be verified. get_app_state returns a compact readiness block and compact tree nodes (null, empty and default fields left out, actions listed by name) by default; pass verbose=true for the full diagnostics dump and full nodes. Pass interactive_only=true to get only nodes with an action, editable text or a value, plus headings, status/live regions, windows and dialogs; containers are collapsed and element_index values match the full tree. A title or window_id target narrows an app that exposes several windows under one AT-SPI application root (Chromium) to that window's subtree, keeping the app's popups and dialogs. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, read, or time budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 10000 and 64), not by lowering max_nodes. A compacted tree too large to return inline comes back as its leading nodes, with accessibility_tree_partial=true, plus accessibility_tree_spill.path (absent when the file could not be written), a private JSON file with the whole tree and the same element_index values; search that file instead of requesting the tree again, or page through it with get_tree_page when files are not readable. Electron apps with only window/menu chrome may need --force-renderer-accessibility to expose renderer content.";
+
+const REPL_ONLY_SERVER_INSTRUCTIONS: &str = "Control Linux desktop apps through the persistent desktop JavaScript REPL (`js` / `js_reset`). Start with `await desktop.getState()` or `const win = await desktop.window(titleOrApp)`. Use `win.summary()` for a compact interactive AT-SPI listing, `win.find(matcher)` / `win.clickAll(...)` / `win.waitFor(...)` / `win.type(...)` / `win.hotkey(...)` / `win.screenshot()` for multi-step workflows, `desktop.setupAccessibility()` / `desktop.setupWindowTargeting()` if diagnostics report missing setup, and `desktop.help()` for the full handle API. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data.";
+
+#[tool_handler(router = self.mcp_tool_router())]
 impl ServerHandler for ComputerUseLinux {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        let instructions = if crate::repl::repl_only_enabled(self.http_transport) {
+            REPL_ONLY_SERVER_INSTRUCTIONS.to_string()
+        } else if crate::repl::repl_enabled_for_transport(self.http_transport) {
+            format!(
+                "For multi-step desktop workflows, prefer `js` (persistent desktop JavaScript REPL with `desktop`/`cua` window and element handles) or `run_batch` to complete chains in a single turn. {DEFAULT_SERVER_INSTRUCTIONS_BODY}"
+            )
+        } else {
+            format!(
+                "For multi-step desktop sequences (multiple clicks, keys, or form actions on known targets), prefer `run_batch` to execute ordered steps in a single turn. {DEFAULT_SERVER_INSTRUCTIONS_BODY}"
+            )
+        };
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "computer-use-linux",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(instructions)
+    }
+
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -3706,6 +4601,48 @@ struct CompletionOutput {
     ok: bool,
     cue: String,
     note: String,
+}
+
+/// Why a `monitor` index cannot be cropped from a capture with this fit, or
+/// None when the capture covers the whole layout.
+fn partial_capture_monitor_refusal(fit: &crate::abs_pointer::CaptureFit) -> Option<String> {
+    match fit {
+        crate::abs_pointer::CaptureFit::WholeLayout => None,
+        crate::abs_pointer::CaptureFit::Placed(_) => Some(
+            "this capture covers one output of several, so a monitor index cannot be cropped from it; capture the full desktop instead"
+                .to_string(),
+        ),
+        crate::abs_pointer::CaptureFit::Unsupported(reason) => Some(format!(
+            "this capture cannot be placed in the output layout ({reason}); capture the full desktop instead"
+        )),
+    }
+}
+
+/// The size of a new full capture, for the paths that only need to know
+/// what the capture covers.
+async fn raw_capture_size() -> Option<(u32, u32)> {
+    let capture = capture_screenshot_raw().await.ok()?;
+    Some((capture.width, capture.height))
+}
+
+/// An Umbriel window as listed for the capture a window-relative point is
+/// mapped in. `capture_rect` is that capture, taken first when the session
+/// has none yet; without one the action is refused, since bounds listed for
+/// a capture that was only assumed can be in another space.
+async fn window_for_primed_capture<L, LFut>(
+    capture_rect: impl Future<Output = Option<(i32, i32, i32, i32)>>,
+    relist: L,
+) -> std::result::Result<crate::windowing::WindowInfo, String>
+where
+    L: FnOnce(u32, u32) -> LFut,
+    LFut: Future<Output = Result<crate::windowing::WindowInfo>>,
+{
+    let (_, _, width, height) = capture_rect.await.ok_or_else(|| {
+        "Could not determine screenshot dimensions for window-relative coordinates.".to_string()
+    })?;
+    relist(width as u32, height as u32)
+        .await
+        .map_err(|error| format!("Could not read target-window bounds for this capture: {error:#}"))
 }
 
 async fn send_completion_notification(program: &Path, limit: Duration) -> CompletionOutput {
@@ -3978,7 +4915,10 @@ pub async fn serve_mcp(listen: Option<crate::http_listen::ListenConfig>) -> Resu
     if let Some(config) = listen {
         server.require_snapshot_ids = true;
         server.http_transport = true;
-        let signal = crate::http_listen::serve_http(server, config).await?;
+        let served = crate::http_listen::serve_http(server, config).await;
+        crate::agent_seat::shutdown();
+        crate::virtual_pen::shutdown();
+        let signal = served?;
         tree_spiller.remove_current();
         std::process::exit(128 + signal);
     }
@@ -3994,6 +4934,8 @@ pub async fn serve_mcp(listen: Option<crate::http_listen::ListenConfig>) -> Resu
     let signal = tokio::select! {
         result = running.waiting() => {
             tree_spiller.remove_current();
+            crate::agent_seat::shutdown();
+            crate::virtual_pen::shutdown();
             result?;
             return Ok(());
         }
@@ -4001,6 +4943,8 @@ pub async fn serve_mcp(listen: Option<crate::http_listen::ListenConfig>) -> Resu
         _ = interrupt.recv() => libc::SIGINT,
     };
     tree_spiller.remove_current();
+    crate::agent_seat::shutdown();
+    crate::virtual_pen::shutdown();
     // Exit now: returning would wait forever for the stdin reader thread.
     std::process::exit(128 + signal);
 }
@@ -4107,6 +5051,27 @@ struct PostActionCaptureParams {
     /// is true, call get_app_state with a higher max_nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     include_tree: Option<bool>,
+    /// Node encoding of the include_tree tree: "minimal", "compact" (the
+    /// default) or "full". get_tree_page pages it in the same encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_detail: Option<NodeDetail>,
+    /// Most bytes of include_tree nodes to return inline. 0 returns none: the
+    /// whole tree is still cached, so get_tree_page searches it and
+    /// element_index actions work on it. The action's own result is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tree_bytes: Option<usize>,
+}
+
+/// The tree-only capture perform_action and set_value take after their own
+/// screenshot: no screenshot fields, but the caller's tree encoding and
+/// inline byte cap.
+fn element_tree_capture(capture: &PostActionCaptureParams) -> PostActionCaptureParams {
+    PostActionCaptureParams {
+        include_tree: Some(true),
+        tree_detail: capture.tree_detail,
+        max_tree_bytes: capture.max_tree_bytes,
+        ..Default::default()
+    }
 }
 
 /// The fields of a tool call that decide whether its screenshot_file_path
@@ -4212,6 +5177,11 @@ struct PostActionObservation {
     /// tree is in this private file, with the same element_index values.
     #[serde(skip_serializing_if = "Option::is_none")]
     accessibility_tree_spill: Option<crate::tree_spill::TreeSpill>,
+    /// True when the post-action accessibility_tree holds only its leading
+    /// nodes (too large to return inline, or cut by max_tree_bytes), whether
+    /// or not the spill file could be written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accessibility_tree_partial: Option<bool>,
     /// True when the post-action accessibility tree was scoped to the target app/window.
     #[serde(skip_serializing_if = "Option::is_none")]
     tree_scoped: Option<bool>,
@@ -4487,8 +5457,24 @@ struct GetAppStateParams {
     /// Containers are collapsed: each node's parent_index points at its
     /// nearest kept ancestor. element_index values are the same as in the full
     /// tree, so they work with click, perform_action and set_value.
+    /// The full tree is still cached: get_tree_page with
+    /// interactive_only=false reads text this view leaves out; query, role
+    /// and within search the same view unless interactive_only=false is passed.
     #[serde(default)]
     interactive_only: Option<bool>,
+    /// Node encoding: "minimal" (index, role, name, text, value and
+    /// distinguishing states only; the smallest), "compact" (the default), or
+    /// "full". Overrides the node encoding verbose would choose; verbose still
+    /// adds the diagnostics report.
+    #[serde(default)]
+    tree_detail: Option<NodeDetail>,
+    /// Most bytes of tree nodes to return inline (default and cap 32000).
+    /// 0 returns no nodes: the call still reads and caches the whole tree
+    /// under a new snapshot_id, so get_tree_page searches it (query, role,
+    /// within) and element_index actions work on it. Errors, warnings and the
+    /// readiness block are returned as usual.
+    #[serde(default)]
+    max_tree_bytes: Option<usize>,
 }
 
 impl GetAppStateParams {
@@ -4551,6 +5537,18 @@ struct ScreenshotParams {
     /// Capture the whole desktop even when a window is targeted (default false).
     #[serde(default)]
     full_screen: Option<bool>,
+    /// Capture one monitor: its 0-based index in reading order. Monitors
+    /// whose vertical ranges overlap form a row; rows go top to bottom and
+    /// each row left to right, so side-by-side monitors are numbered left to
+    /// right even when they are not top-aligned. The desktop is captured and cropped to
+    /// that monitor before any resize, so a multi-monitor span is not shrunk
+    /// to fit max_width. The caption reports monitor, monitor_count,
+    /// monitor_x and monitor_y, the monitor's origin in full-desktop
+    /// coordinates: image pixel (px, py) is click x = monitor_x + px / scale,
+    /// y = monitor_y + py / scale. Not combined with a window target. Refused
+    /// when the monitor layout cannot be read.
+    #[serde(default)]
+    monitor: Option<u32>,
     /// Maximum returned screenshot width in pixels (default 1920, hard-capped).
     #[serde(default)]
     max_width: Option<u32>,
@@ -4683,7 +5681,13 @@ fn structured_tool_result<T: Serialize>(
     let value = serde_json::to_value(&output).map_err(|error| {
         ErrorData::internal_error(format!("failed to serialize tool output: {error}"), None)
     })?;
-    let is_error = value.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+    // The one-time background notice is not a failure: repeating the call
+    // delivers it.
+    let is_error = value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        && value
+            .pointer("/background/retry_to_continue")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true);
     let mut result = CallToolResult::structured(value);
     result.is_error = Some(is_error);
     if let Some(capture) = screenshot {
@@ -4711,6 +5715,107 @@ struct GetTreePageParams {
     /// If a later snapshot replaced it, no nodes are returned.
     #[serde(default)]
     snapshot_id: Option<String>,
+    /// Return only nodes whose name, text or description contains this,
+    /// ignoring case (for example a price symbol, a product word, or a
+    /// heading). The offset counts matching nodes.
+    #[serde(default)]
+    query: Option<String>,
+    /// Return only nodes whose role contains this, ignoring case (for example
+    /// heading, link, or entry).
+    #[serde(default)]
+    role: Option<String>,
+    /// Return only this element_index and the nodes below it, such as one
+    /// result list or article.
+    #[serde(default)]
+    within: Option<u32>,
+    /// Page only interactive nodes (true) or the whole cached tree (false).
+    /// Defaults to how the snapshot was returned, so a get_app_state
+    /// interactive_only result pages the same way; pass false to read text
+    /// that view left out.
+    #[serde(default)]
+    interactive_only: Option<bool>,
+    /// Node encoding for this page: "minimal", "compact" or "full". Defaults
+    /// to the encoding of the snapshot.
+    #[serde(default)]
+    tree_detail: Option<NodeDetail>,
+}
+
+impl GetTreePageParams {
+    fn has_filter(&self) -> bool {
+        self.query.as_deref().is_some_and(|query| !query.is_empty())
+            || self.role.as_deref().is_some_and(|role| !role.is_empty())
+            || self.within.is_some()
+    }
+}
+
+/// The nodes of a cached tree that get_tree_page pages, in tree order. The
+/// view is the interactive one when `interactive_only` (the snapshot's own,
+/// `interactive_view`, when it has one; otherwise computed on the whole tree)
+/// and the whole tree otherwise. `within` is resolved on the whole tree and
+/// then applied to that view, so a container the interactive view drops
+/// still bounds it, and interactive membership (live regions included) and
+/// parent_index values are those of the whole-tree view. Then role and query.
+fn tree_page_view(
+    whole: Vec<AccessibilityNode>,
+    interactive_view: Option<Vec<AccessibilityNode>>,
+    interactive_only: bool,
+    params: &GetTreePageParams,
+) -> Vec<AccessibilityNode> {
+    // Nodes come in traversal order, so a parent is seen before its children.
+    let inside: Option<std::collections::HashSet<u32>> = params.within.map(|within| {
+        let mut inside = std::collections::HashSet::new();
+        for node in &whole {
+            if node.index == within
+                || node
+                    .parent_index
+                    .is_some_and(|parent| inside.contains(&parent))
+            {
+                inside.insert(node.index);
+            }
+        }
+        inside
+    });
+    let nodes = if interactive_only {
+        interactive_view.unwrap_or_else(|| interactive_accessibility_tree(whole))
+    } else {
+        whole
+    };
+    let nodes: Vec<AccessibilityNode> = match &inside {
+        Some(inside) => nodes
+            .into_iter()
+            .filter(|node| inside.contains(&node.index))
+            .collect(),
+        None => nodes,
+    };
+    let query = params
+        .query
+        .as_deref()
+        .filter(|query| !query.is_empty())
+        .map(str::to_lowercase);
+    let role = params
+        .role
+        .as_deref()
+        .filter(|role| !role.is_empty())
+        .map(str::to_lowercase);
+    nodes
+        .into_iter()
+        .filter(|node| {
+            let role_matches = role
+                .as_deref()
+                .is_none_or(|role| node.role.to_lowercase().contains(role));
+            let query_matches = query.as_deref().is_none_or(|query| {
+                [
+                    node.name.as_deref(),
+                    node.description.as_deref(),
+                    node.text.as_ref().and_then(|text| text.content.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|field| field.to_lowercase().contains(query))
+            });
+            role_matches && query_matches
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -4867,6 +5972,12 @@ struct GetAppStateOutput {
     /// tree is in this private file, with the same element_index values.
     #[serde(skip_serializing_if = "Option::is_none")]
     accessibility_tree_spill: Option<crate::tree_spill::TreeSpill>,
+    /// True when accessibility_tree holds only the leading nodes of the
+    /// compacted tree: it was too large to return inline, or max_tree_bytes
+    /// cut it. The whole tree stays cached under snapshot_id for
+    /// get_tree_page, and is in accessibility_tree_spill when that file could
+    /// be written. A search over the inline nodes alone can miss elements.
+    accessibility_tree_partial: bool,
     /// True when the snapshot was limited to selected app roots rather than the
     /// full desktop AT-SPI registry.
     tree_scoped: bool,
@@ -4975,6 +6086,20 @@ struct ClickParams {
     /// Requires a window target; missing targets are rejected.
     #[serde(default)]
     relative: Option<bool>,
+    /// "background" sends the input through the agent's own pointer, so the
+    /// user's pointer and keyboard focus stay where they are: on X11 without
+    /// a window manager (an XInput 2 master pointer) and on sway 1.10 or later
+    /// (a transient seat). On GNOME and KDE Plasma Wayland a virtual pen (a touch pan for
+    /// scroll) leaves the user's pointer alone, but a click still focuses the
+    /// window, and apps without tablet support ignore it. Needs a window
+    /// target and x and y over that window, in screenshot capture pixels or,
+    /// with relative=true, from the window screenshot's crop origin; an
+    /// element has no background route. Elsewhere the
+    /// first such call in a server session sends nothing and returns a
+    /// notice; repeated, and for every later such call, it goes through the
+    /// user's pointer as with "focus". Default: "focus".
+    #[serde(default)]
+    delivery: Option<KeyboardDelivery>,
     #[serde(flatten)]
     capture: PostActionCaptureParams,
 }
@@ -5244,6 +6369,20 @@ struct ScrollParams {
     /// Requires a window target; missing targets are rejected.
     #[serde(default)]
     relative: Option<bool>,
+    /// "background" sends the input through the agent's own pointer, so the
+    /// user's pointer and keyboard focus stay where they are: on X11 without
+    /// a window manager (an XInput 2 master pointer) and on sway 1.10 or later
+    /// (a transient seat). On GNOME and KDE Plasma Wayland a virtual pen (a touch pan for
+    /// scroll) leaves the user's pointer alone, but a click still focuses the
+    /// window, and apps without tablet support ignore it. Needs a window
+    /// target and x and y over that window, in screenshot capture pixels or,
+    /// with relative=true, from the window screenshot's crop origin; an
+    /// element has no background route. Elsewhere the
+    /// first such call in a server session sends nothing and returns a
+    /// notice; repeated, and for every later such call, it goes through the
+    /// user's pointer as with "focus". Default: "focus".
+    #[serde(default)]
+    delivery: Option<KeyboardDelivery>,
     #[serde(flatten)]
     capture: PostActionCaptureParams,
 }
@@ -5296,8 +6435,151 @@ struct DragParams {
     end_x: i32,
     /// End y in raw screenshot capture pixels.
     end_y: i32,
+    /// Window id from a recent list_windows: the window a background drag
+    /// runs in. The first target field set decides, in this order:
+    /// window_id, pid, app_id, wm_class, window_title. A drag with
+    /// "focus" delivery ignores the target.
+    #[serde(
+        default,
+        deserialize_with = "crate::windowing::types::deserialize_window_id"
+    )]
+    #[schemars(range(max = crate::windowing::types::MAX_WINDOW_ID))]
+    window_id: Option<u64>,
+    /// Process id. It must match exactly one window.
+    #[serde(default)]
+    pid: Option<u32>,
+    /// Application id, ignoring ASCII case: the full desktop id, or its last
+    /// dot-separated segment.
+    #[serde(default)]
+    app_id: Option<String>,
+    /// Window manager class, an exact match ignoring ASCII case.
+    #[serde(default)]
+    wm_class: Option<String>,
+    /// Window title substring, ignoring ASCII case.
+    #[serde(default)]
+    window_title: Option<String>,
+    /// "background" drags with a virtual pen on GNOME and KDE Plasma Wayland, so the
+    /// user's pointer stays where it is; both points must be on the target
+    /// window, with no window stacked above them. Elsewhere the first such
+    /// call in a server session sends nothing and returns a notice;
+    /// repeated, and for every later such call, the drag goes through the
+    /// user's pointer as with "focus". Default: "focus".
+    #[serde(default)]
+    delivery: Option<KeyboardDelivery>,
     #[serde(flatten)]
     capture: PostActionCaptureParams,
+}
+
+impl DragParams {
+    fn window_target(&self) -> Option<WindowTarget> {
+        optional_window_target(
+            self.window_id,
+            self.pid,
+            &self.app_id,
+            &self.wm_class,
+            &self.window_title,
+        )
+    }
+}
+
+/// How type_text and press_key deliver input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum KeyboardDelivery {
+    /// Focus the target window, then type into it.
+    Focus,
+    /// Leave the user's keyboard focus alone and deliver through a route the
+    /// call names.
+    Background,
+}
+
+/// The background delivery fields type_text and press_key share.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+struct BackgroundKeyboardParams {
+    /// "focus" focuses the target window and types into it. "background"
+    /// leaves the user's keyboard focus where it is and delivers through the
+    /// route the call names: an element (element_index, element_identifier
+    /// or role/name/states), a browser_tab, or a terminal (tty, terminal_pid,
+    /// terminal_command, terminal_cwd, or a terminal window) whose program
+    /// runs in tmux. When no route serves the target, the first such call in
+    /// a server session sends nothing and returns a notice; repeated, and
+    /// for every later such call, the input goes through normal focused
+    /// input (an element gets keyboard focus first, a browser_tab targets
+    /// the one window whose title contains it). A wrong or ambiguous target is still an
+    /// error. Default: "background" when an element or browser_tab is named,
+    /// else "focus".
+    #[serde(default)]
+    delivery: Option<KeyboardDelivery>,
+    /// Background delivery to an element: its element_index from the latest
+    /// get_app_state or include_tree snapshot. type_text inserts at its caret
+    /// (or end) through AT-SPI EditableText and reads it back; press_key runs
+    /// the AT-SPI action the key means (Enter or space on a button or menu
+    /// item, space on a check box, radio button or toggle, Enter on a link
+    /// or on a single-line field with an activate action).
+    #[serde(default)]
+    element_index: Option<u32>,
+    /// snapshot_id of the result element_index or the selector comes from.
+    /// If a later snapshot replaced it, the call is refused before input.
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    /// A node's object_ref from get_app_state or get_tree_page, for
+    /// background delivery to that element. Wins over element_index and the
+    /// selectors.
+    #[serde(default)]
+    element_identifier: Option<String>,
+    /// Background delivery to the element whose AT-SPI role contains this,
+    /// ignoring case (with name and states, it must match one element).
+    #[serde(default)]
+    role: Option<String>,
+    /// Background delivery to the element whose accessible name contains
+    /// this, ignoring case.
+    #[serde(default)]
+    name: Option<String>,
+    /// AT-SPI states the background target element must all have.
+    #[serde(default)]
+    states: Vec<String>,
+    /// Background delivery to a browser tab over DevTools: a target id, or a
+    /// case-insensitive substring of one page's URL or title. Needs
+    /// COMPUTER_USE_LINUX_DEVTOOLS (the loopback port of a browser the user
+    /// started with --remote-debugging-port, or its DevToolsActivePort
+    /// file). Input goes to the tab's focused element.
+    #[serde(default)]
+    browser_tab: Option<String>,
+}
+
+impl BackgroundKeyboardParams {
+    fn selector(&self) -> ElementSelector<'_> {
+        ElementSelector {
+            role: self.role.as_deref(),
+            name: self.name.as_deref(),
+            text: None,
+            states: &self.states,
+        }
+    }
+
+    fn names_element(&self) -> bool {
+        self.element_index.is_some()
+            || trimmed_nonempty(self.element_identifier.as_deref()).is_some()
+            || !self.selector().is_empty()
+    }
+
+    fn browser_tab(&self) -> Option<&str> {
+        trimmed_nonempty(self.browser_tab.as_deref())
+    }
+
+    /// Whether the call asks for background delivery. An element or tab has
+    /// no focus route, so naming one with delivery "focus" is refused.
+    fn background(&self) -> std::result::Result<bool, String> {
+        let named = self.names_element() || self.browser_tab().is_some();
+        match self.delivery {
+            Some(KeyboardDelivery::Background) => Ok(true),
+            Some(KeyboardDelivery::Focus) if named => Err(
+                "Nothing was sent: an element or browser_tab is delivered in the background only; drop delivery or pass delivery=\"background\".".to_string(),
+            ),
+            Some(KeyboardDelivery::Focus) => Ok(false),
+            None => Ok(named),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -5347,6 +6629,8 @@ struct PressKeyParams {
     #[serde(default)]
     title: Option<String>,
     #[serde(flatten)]
+    background: BackgroundKeyboardParams,
+    #[serde(flatten)]
     capture: PostActionCaptureParams,
 }
 
@@ -5395,11 +6679,30 @@ struct TypeTextParams {
     /// match outside a terminal match, the first wins.
     #[serde(default)]
     title: Option<String>,
+    /// On GNOME Wayland, use portal clipboard paste when verified AT-SPI
+    /// cannot insert the text. The previous clipboard is restored afterwards.
+    #[serde(default)]
+    paste_fallback: bool,
+    #[serde(flatten)]
+    background: BackgroundKeyboardParams,
     #[serde(flatten)]
     capture: PostActionCaptureParams,
 }
 
 impl PressKeyParams {
+    /// Point the window selectors at `target`, for focused input.
+    fn set_window_target(&mut self, target: &WindowTarget) {
+        self.window_id = target.window_id;
+        self.pid = target.pid;
+        self.tty = target.tty.clone();
+        self.terminal_pid = target.terminal_pid;
+        self.terminal_command = target.terminal_command.clone();
+        self.terminal_cwd = target.terminal_cwd.clone();
+        self.app_id = target.app_id.clone();
+        self.wm_class = target.wm_class.clone();
+        self.title = target.title.clone();
+    }
+
     fn window_target(&self) -> WindowTarget {
         WindowTarget {
             window_id: self.window_id,
@@ -5416,6 +6719,19 @@ impl PressKeyParams {
 }
 
 impl TypeTextParams {
+    /// Point the window selectors at `target`, for focused input.
+    fn set_window_target(&mut self, target: &WindowTarget) {
+        self.window_id = target.window_id;
+        self.pid = target.pid;
+        self.tty = target.tty.clone();
+        self.terminal_pid = target.terminal_pid;
+        self.terminal_command = target.terminal_command.clone();
+        self.terminal_cwd = target.terminal_cwd.clone();
+        self.app_id = target.app_id.clone();
+        self.wm_class = target.wm_class.clone();
+        self.title = target.title.clone();
+    }
+
     fn window_target(&self) -> WindowTarget {
         WindowTarget {
             window_id: self.window_id,
@@ -5448,6 +6764,10 @@ struct ActionOutput {
 struct ActionToolOutput {
     #[serde(flatten)]
     action: ActionOutput,
+    /// For a call that asked for background delivery: whether a background
+    /// route delivered it, or why not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<BackgroundReport>,
     #[serde(flatten)]
     observation: PostActionObservation,
 }
@@ -5486,9 +6806,23 @@ fn key_press_character(text: &str) -> Option<char> {
     text.chars().find(|ch| ch.is_control())
 }
 
+#[cfg(test)]
 fn type_text_control_character_refusal(refusal: &str, key: char) -> String {
+    type_text_control_character_refusal_for_fallbacks(refusal, key, false)
+}
+
+fn type_text_control_character_refusal_for_fallbacks(
+    refusal: &str,
+    key: char,
+    paste_fallback: bool,
+) -> String {
+    let fallback_label = if paste_fallback {
+        "The AT-SPI and clipboard text fallbacks were not used"
+    } else {
+        "The AT-SPI text fallback was not used"
+    };
     format!(
-        "{refusal} The AT-SPI text fallback was not used: the text contains U+{:04X}, which typing sends as a key press such as Enter or Tab, and inserting it is not the same. Type the text without it, then send the key with press_key.",
+        "{refusal} {fallback_label}: the text contains U+{:04X}, which typing sends as a key press such as Enter or Tab, and inserting it is not the same. Type the text without it, then send the key with press_key.",
         key as u32
     )
 }
@@ -5497,12 +6831,15 @@ fn type_text_control_character_refusal(refusal: &str, key: char) -> String {
 /// success message.
 fn type_text_atspi_result(
     refusal: &str,
-    missing: crate::keyboard_keymap::MissingLayoutKeysym,
+    missing: Option<crate::keyboard_keymap::MissingLayoutKeysym>,
     text: &str,
     insert: Result<FocusedTextInsert>,
 ) -> std::result::Result<String, String> {
     const MAY_HAVE_CHANGED: &str = "The field may have changed; re-observe it before retrying.";
-    let because = format!("because GNOME {}", missing.summary());
+    let because = match missing {
+        Some(missing) => format!("because GNOME {}", missing.summary()),
+        None => "for the GNOME paste fallback".to_string(),
+    };
     let route = format!("{TYPE_TEXT_ATSPI_ROUTE} {because}");
     let unverified = format!("{TYPE_TEXT_ATSPI_UNVERIFIED}: the text was sent {because}");
     match insert {
@@ -5527,6 +6864,9 @@ fn type_text_atspi_result(
         }
         Ok(FocusedTextInsert::PasswordField) => Err(format!(
             "{refusal} The focused field is a password field, so the AT-SPI text fallback was not used. set_value can fill it."
+        )),
+        Ok(FocusedTextInsert::PasswordUnverifiable) => Err(format!(
+            "{refusal} No AT-SPI text fallback: the field is a password field."
         )),
         Ok(FocusedTextInsert::Mismatch {
             expected_count,
@@ -6040,6 +7380,7 @@ impl ComputerUseLinux {
     ) {
         let screenshot_scope = capture.screenshot_scope();
         let include_tree = capture.include_tree.unwrap_or(false);
+        let tree_detail = capture.tree_detail.unwrap_or_default();
         if screenshot_scope.is_none() && !include_tree {
             return (PostActionObservation::default(), None, Vec::new());
         }
@@ -6298,6 +7639,7 @@ impl ComputerUseLinux {
                     observation.accessibility_tree_raw_count = Some(0);
                     observation.tree_scoped = Some(false);
                     observation.accessibility_tree_truncated = Some(false);
+                    observation.accessibility_tree_partial = Some(false);
                     observation.accessibility_error = Some(error);
                 }
                 Ok(snapshot) => {
@@ -6319,6 +7661,7 @@ impl ComputerUseLinux {
                             snapshot.root_pid,
                             tree_window,
                             snapshot.window_scope.clone(),
+                            tree_detail,
                         )
                         .await,
                     );
@@ -6342,14 +7685,16 @@ impl ComputerUseLinux {
                     if let Some(note) = shell_only_note {
                         notes.push(note.to_string());
                     }
-                    let mut nodes = TreeNodes::from(nodes);
-                    let (spill, spill_note) = fit_tree(
+                    let mut nodes = TreeNodes::new(nodes, tree_detail);
+                    let fit = fit_tree_capped(
                         &self.tree_spiller,
                         &mut nodes,
                         tree_budget(POST_ACTION_RESULT_RESERVE),
+                        capture.max_tree_bytes,
                     );
-                    notes.extend(spill_note);
-                    observation.accessibility_tree_spill = spill;
+                    notes.extend(fit.note);
+                    observation.accessibility_tree_spill = fit.spill;
+                    observation.accessibility_tree_partial = Some(fit.partial);
                     observation.accessibility_tree = Some(nodes);
                     observation.accessibility_tree_raw_count = Some(raw_count);
                     observation.tree_scoped = Some(snapshot.scoped);
@@ -6363,6 +7708,7 @@ impl ComputerUseLinux {
                     observation.accessibility_tree_raw_count = Some(0);
                     observation.tree_scoped = Some(false);
                     observation.accessibility_tree_truncated = Some(false);
+                    observation.accessibility_tree_partial = Some(false);
                     observation.accessibility_error = Some(error);
                 }
             }
@@ -6410,10 +7756,7 @@ impl ComputerUseLinux {
             Ok(target) => {
                 // The dispatched element's scope was bound before the action.
                 // A later snapshot must not narrow its process to another window.
-                let tree_params = PostActionCaptureParams {
-                    include_tree: Some(true),
-                    ..Default::default()
-                };
+                let tree_params = element_tree_capture(capture);
                 // A screenshot of this action already waited the settle delay.
                 self.capture_post_action_observation_with(
                     &tree_params,
@@ -6435,6 +7778,7 @@ impl ComputerUseLinux {
                     accessibility_tree_raw_count: Some(0),
                     tree_scoped: Some(false),
                     accessibility_tree_truncated: Some(false),
+                    accessibility_tree_partial: Some(false),
                     accessibility_error: Some(message.clone()),
                     ..Default::default()
                 };
@@ -6466,16 +7810,32 @@ impl ComputerUseLinux {
 
     async fn finish_action_output(
         &self,
-        mut output: ActionOutput,
+        output: ActionOutput,
         capture: &PostActionCaptureParams,
         target: Option<&WindowTarget>,
         raised: TargetRaised,
         scope: PostActionScope,
     ) -> Result<CallToolResult, ErrorData> {
+        self.finish_background_output(output, capture, target, raised, scope, None)
+            .await
+    }
+
+    /// finish_action_output with the background delivery report of a call
+    /// that asked for it.
+    async fn finish_background_output(
+        &self,
+        mut output: ActionOutput,
+        capture: &PostActionCaptureParams,
+        target: Option<&WindowTarget>,
+        raised: TargetRaised,
+        scope: PostActionScope,
+        background: Option<BackgroundReport>,
+    ) -> Result<CallToolResult, ErrorData> {
         if !output.ok {
             return self.action_tool_result(
                 ActionToolOutput {
                     action: output,
+                    background,
                     observation: PostActionObservation::default(),
                 },
                 None,
@@ -6488,6 +7848,7 @@ impl ComputerUseLinux {
         self.action_tool_result(
             ActionToolOutput {
                 action: output,
+                background,
                 observation,
             },
             screenshot,
@@ -6634,6 +7995,23 @@ impl ComputerUseLinux {
         capture_width: u32,
         capture_height: u32,
     ) -> Result<WindowCoordinateMap> {
+        // The target was resolved before this capture was taken. Umbriel's
+        // bounds depend on what the capture covers, so they are read again
+        // for the frame in hand: bounds for another capture space are never
+        // applied to it.
+        let relisted;
+        let window = if window.backend == crate::windowing::backends::umbriel::UMBRIEL_BACKEND {
+            relisted = crate::windowing::backends::umbriel::window_for_capture(
+                window,
+                capture_width,
+                capture_height,
+            )
+            .await
+            .context("could not read the target window's bounds for this capture")?;
+            &relisted
+        } else {
+            window
+        };
         let bounds = window.bounds.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "targeted screenshot requires window bounds; refusing to return the full desktop"
@@ -6710,6 +8088,30 @@ impl ComputerUseLinux {
             .focused_window
             .as_ref()
             .unwrap_or(&focus.requested_window);
+        self.window_coordinate_map(window).await
+    }
+
+    /// Where a window's screenshot crop sits in capture pixels, for
+    /// window-relative coordinates.
+    async fn window_coordinate_map(
+        &self,
+        window: &WindowInfo,
+    ) -> std::result::Result<WindowCoordinateMap, String> {
+        // Umbriel's bounds depend on what the capture covers: read them for
+        // the capture the caller's coordinates come from. Before the first
+        // capture of a session there is none yet, and the pointer's own
+        // capture comes after this mapping, so one is taken here instead of
+        // trusting bounds that only assume what the capture will cover.
+        let relisted;
+        let window = if window.backend == crate::windowing::backends::umbriel::UMBRIEL_BACKEND {
+            relisted = window_for_primed_capture(self.capture_space_rect(), |width, height| {
+                crate::windowing::backends::umbriel::window_for_capture(window, width, height)
+            })
+            .await?;
+            &relisted
+        } else {
+            window
+        };
         if !matches!(
             window.backend.as_str(),
             GNOME_SHELL_EXTENSION_BACKEND
@@ -7203,15 +8605,23 @@ impl ComputerUseLinux {
     /// by the screenshot pipeline), for checks against click coordinates.
     /// Best-effort; None disables the check.
     async fn capture_space_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        self.capture_space_rect_with(raw_capture_size).await
+    }
+
+    async fn capture_space_rect_with<C, CFut>(&self, capture: C) -> Option<(i32, i32, i32, i32)>
+    where
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = Option<(u32, u32)>>,
+    {
         let cached = self.desktop_size.lock().ok().and_then(|guard| *guard);
         if let Some((w, h)) = cached {
             return Some((0, 0, w as i32, h as i32));
         }
         // One-time prime: a full-frame capture reveals the desktop size when
         // no prior capture is available.
-        let raw = capture_screenshot_raw().await.ok()?;
-        self.cache_desktop_size(raw.width, raw.height);
-        (raw.width > 0 && raw.height > 0).then_some((0, 0, raw.width as i32, raw.height as i32))
+        let (width, height) = capture().await?;
+        self.cache_desktop_size(width, height);
+        (width > 0 && height > 0).then_some((0, 0, width as i32, height as i32))
     }
 
     /// Warn when a targeted window pokes outside every monitor: clicks and
@@ -7741,6 +9151,7 @@ impl ComputerUseLinux {
         target_pid: Option<u32>,
         window: Option<(u64, String)>,
         window_scope: Option<String>,
+        detail: NodeDetail,
     ) -> String {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         self.store_snapshot_for(
@@ -7749,7 +9160,8 @@ impl ComputerUseLinux {
             None,
             window,
             TreeShape {
-                detail: NodeDetail::Compact,
+                detail,
+                search_tree: None,
                 window_scope,
             },
         )
@@ -7845,6 +9257,7 @@ impl ComputerUseLinux {
                 window_backend: window.map(|(_, backend)| backend),
                 recovery_scope,
                 detail: shape.detail,
+                search_nodes: shape.search_tree,
                 window_scope: shape.window_scope,
             };
         }
@@ -9325,6 +10738,61 @@ fn tree_budget(rest: usize) -> usize {
     crate::tree_spill::INLINE_RESULT_BYTES.saturating_sub(rest + SPILL_NOTE_RESERVE)
 }
 
+/// A tree fitted into a result: the spill file, a note for the message, and
+/// whether the result holds only the leading nodes of the tree.
+struct TreeFit {
+    spill: Option<crate::tree_spill::TreeSpill>,
+    note: Option<String>,
+    partial: bool,
+}
+
+/// fit_tree under a caller's max_tree_bytes cap. The cap only trims what the
+/// result carries: the snapshot was already cached whole, so get_tree_page
+/// searches it, and its element_index values stay valid for actions. Without
+/// a cap this is fit_tree. `partial` is set whenever nodes were left out,
+/// also when the spill file could not be written and no spill names them.
+fn fit_tree_capped(
+    spiller: &crate::tree_spill::TreeSpiller,
+    tree: &mut TreeNodes,
+    budget: usize,
+    max_tree_bytes: Option<usize>,
+) -> TreeFit {
+    let total = tree.len();
+    let (spill, note) = match max_tree_bytes.filter(|&cap| cap < budget) {
+        Some(cap) => fit_tree_under_cap(spiller, tree, cap),
+        None => fit_tree(spiller, tree, budget),
+    };
+    TreeFit {
+        spill,
+        note,
+        partial: tree.len() < total,
+    }
+}
+
+fn fit_tree_under_cap(
+    spiller: &crate::tree_spill::TreeSpiller,
+    tree: &mut TreeNodes,
+    cap: usize,
+) -> (Option<crate::tree_spill::TreeSpill>, Option<String>) {
+    let total = tree.len();
+    let detail = tree.detail;
+    let (spill, file) = match spiller.fit(&mut tree.nodes, detail, cap) {
+        Ok(None) => return (None, None),
+        Ok(Some(spill)) => {
+            let file = format!(" and in {}", spill.path);
+            (Some(spill), file)
+        }
+        // The tree is still cached, so get_tree_page reaches it; say why the
+        // file the note would otherwise name is missing.
+        Err((_, error)) => (None, format!(" (writing it to a file failed: {error})")),
+    };
+    let note = format!(
+        "max_tree_bytes={cap} kept {} of {total} nodes inline. The whole tree is cached under this snapshot_id{file}: search it with get_tree_page (query, role, within), and act on its element_index values as usual.",
+        tree.len()
+    );
+    (spill, Some(note))
+}
+
 /// Keep `nodes` within the inline budget, spilling the whole tree to a private
 /// file when it does not fit. Returns the spill and a note for the message.
 fn fit_tree(
@@ -9348,7 +10816,7 @@ fn fit_tree(
         Err((inline, error)) => (
             None,
             Some(format!(
-                "The compacted tree has {total} nodes, too large to return inline, and writing it to a file failed ({error}); only the first {inline} are here. Scope to a narrower target to see the rest."
+                "The compacted tree has {total} nodes, too large to return inline, and writing it to a file failed ({error}); only the first {inline} are here (accessibility_tree_partial is set). Page the rest with get_tree_page, or scope to a narrower target."
             )),
         ),
     }
@@ -9432,6 +10900,14 @@ fn nearest_kept_parent(
 /// collapsed: a kept node's parent_index names its nearest kept ancestor and
 /// child_count counts kept children. Indices are not renumbered, so an
 /// element_index means the same node as in the full compacted tree.
+/// The interactive_only view get_app_state returns and actions resolve
+/// against, and the whole compacted tree kept beside it for get_tree_page.
+fn interactive_view_and_search_tree(
+    nodes: Vec<AccessibilityNode>,
+) -> (Vec<AccessibilityNode>, Vec<AccessibilityNode>) {
+    (interactive_accessibility_tree(nodes.clone()), nodes)
+}
+
 fn interactive_accessibility_tree(nodes: Vec<AccessibilityNode>) -> Vec<AccessibilityNode> {
     let position: std::collections::HashMap<u32, usize> = nodes
         .iter()
@@ -9748,7 +11224,10 @@ fn data_url_payload(data_url: &str) -> String {
         .to_string()
 }
 
-fn session_is_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
+pub(crate) fn session_is_wayland(
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+) -> bool {
     match session_type
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -9811,6 +11290,1483 @@ fn prepare_app_state_screenshot(
         };
     }
     prepare_screenshot_payload(raw, options)
+}
+
+/// What background delivery sends.
+#[derive(Debug, Clone, Copy)]
+enum BackgroundInput<'a> {
+    Text(&'a str),
+    Key(&'a str),
+}
+
+impl BackgroundInput<'_> {
+    fn action(&self) -> &'static str {
+        match self {
+            BackgroundInput::Text(_) => "type_text",
+            BackgroundInput::Key(_) => "press_key",
+        }
+    }
+}
+
+/// The route a background type_text or press_key takes. Each one reaches its
+/// target without moving the compositor's keyboard focus.
+#[derive(Debug, Clone)]
+enum BackgroundRoute {
+    /// The element the call names, through AT-SPI.
+    Element,
+    /// A browser tab over DevTools; the selector is its id, URL or title.
+    BrowserTab(String),
+    /// The program in a terminal, by its tty. The pid is the terminal
+    /// window's own process when the tty came from a window: its terminal
+    /// must hold that tty's pty master, so a terminal whose pts belongs to
+    /// another devpts instance (a container) is never mistaken for one here.
+    Terminal(std::path::PathBuf, Option<u32>),
+    /// A whole window, through the agent's own keyboard focus (an X11 master
+    /// keyboard, a sway transient seat, or Hyprland sendkeystate).
+    Seat(Box<WindowInfo>, crate::agent_seat::SeatKind),
+}
+
+impl BackgroundRoute {
+    /// The route name results report.
+    fn name(&self) -> String {
+        match self {
+            BackgroundRoute::Element => "atspi-element".to_string(),
+            BackgroundRoute::BrowserTab(_) => "devtools-tab".to_string(),
+            BackgroundRoute::Terminal(..) => "terminal".to_string(),
+            BackgroundRoute::Seat(_, kind) => kind.name().to_string(),
+        }
+    }
+}
+
+/// Why a background route did not deliver.
+#[derive(Debug)]
+enum BackgroundRefusal {
+    /// No background route serves this target or input in this session (the
+    /// desktop, window manager or app lacks one), and nothing was sent.
+    /// Focused input can deliver it instead.
+    NoRoute(String),
+    /// A wrong, ambiguous or unsafe target, or a failure after input
+    /// started. The call fails.
+    Failed(String),
+}
+
+impl From<String> for BackgroundRefusal {
+    fn from(message: String) -> Self {
+        BackgroundRefusal::Failed(message)
+    }
+}
+
+type BackgroundResult<T> = std::result::Result<T, BackgroundRefusal>;
+
+/// Where focused input goes when background delivery has no route.
+#[derive(Debug, Clone, Default)]
+struct FocusFallback {
+    target: WindowTarget,
+    /// The AT-SPI element to give its window's keyboard focus first.
+    element: Option<String>,
+}
+
+/// What a background type_text, press_key, click or scroll came to.
+enum BackgroundOutcome {
+    /// A background route ran, or the call failed. The route is named when
+    /// the input was delivered.
+    Done(ActionOutput, Option<String>),
+    /// No background route serves the call; focused input to the fallback
+    /// target would deliver it.
+    Unavailable {
+        reason: String,
+        fallback: FocusFallback,
+    },
+}
+
+/// How a call that asked for background delivery was delivered.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct BackgroundReport {
+    /// The call asked for background delivery.
+    requested: bool,
+    /// A background route delivered the input. False: the input went, or
+    /// would go, through the user's keyboard focus and pointer.
+    used: bool,
+    /// The background route used: atspi-element, devtools-tab, terminal,
+    /// x11-master, sway-transient-seat, hyprland-send-key-state, gnome-pen,
+    /// gnome-touch, kwin-pen or kwin-touch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
+    /// False on the one-time notice: nothing was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered: Option<bool>,
+    /// Why no background route serves the call (on the notice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// Repeat the same call to send it through normal focused input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_to_continue: Option<bool>,
+}
+
+impl BackgroundReport {
+    fn routed(route: String) -> Self {
+        Self {
+            requested: true,
+            used: true,
+            route: Some(route),
+            delivered: None,
+            reason: None,
+            retry_to_continue: None,
+        }
+    }
+
+    fn focused() -> Self {
+        Self {
+            requested: true,
+            used: false,
+            route: None,
+            delivered: None,
+            reason: None,
+            retry_to_continue: None,
+        }
+    }
+
+    fn notice(reason: &str) -> Self {
+        Self {
+            requested: true,
+            used: false,
+            route: None,
+            delivered: Some(false),
+            reason: Some(reason.to_string()),
+            retry_to_continue: Some(true),
+        }
+    }
+}
+
+/// The one-time notice when background delivery has no route.
+const BACKGROUND_NOTICE: &str = "Normal input would move the user's keyboard focus and pointer to the target. agent-workspace-linux (https://github.com/agent-sh/agent-workspace-linux) gives the agent its own session that never shares input with the user. To continue with normal input, repeat the call; this notice is not shown again in this session.";
+
+/// The window backend each seat route addresses windows through.
+fn seat_backend_matches(kind: crate::agent_seat::SeatKind, window: &WindowInfo) -> bool {
+    use crate::agent_seat::SeatKind;
+    use crate::windowing::backends::i3::{I3_BACKEND, SWAY_CONTAINER_ID_BASE};
+    let backend = window.backend.as_str();
+    match kind {
+        // i3 answers before EWMH on i3, with plain X11 window ids.
+        SeatKind::X11Master => {
+            backend == crate::windowing::backends::x11::X11_BACKEND
+                || (backend == I3_BACKEND && window.window_id < SWAY_CONTAINER_ID_BASE)
+        }
+        SeatKind::SwayTransientSeat => backend == crate::windowing::backends::i3::I3_BACKEND,
+        SeatKind::HyprlandSendKeyState => backend == registry::HYPRLAND_BACKEND,
+    }
+}
+
+/// A seat failure: no route (nothing sent, focused input can deliver), or a
+/// failure that says whether input may already have gone out.
+fn seat_refusal(error: &anyhow::Error) -> BackgroundRefusal {
+    if crate::agent_seat::lacks_route(error) {
+        BackgroundRefusal::NoRoute(format!("{error:#}"))
+    } else if crate::agent_seat::input_started(error) {
+        BackgroundRefusal::Failed(format!("Input through the agent seat stopped partway and may have been partly delivered; re-observe the target before retrying: {error:#}"))
+    } else {
+        BackgroundRefusal::Failed(format!(
+            "Nothing was sent through the agent seat: {error:#}"
+        ))
+    }
+}
+
+/// A background pointer call for the GNOME virtual pen, in capture pixels.
+#[derive(Debug, Clone, Copy)]
+enum PenRequest {
+    Click {
+        at: (i32, i32),
+        button: crate::agent_seat::PointerButton,
+        count: u32,
+    },
+    Drag {
+        start: (i32, i32),
+        end: (i32, i32),
+    },
+    Scroll {
+        at: (i32, i32),
+        dx: i32,
+        dy: i32,
+    },
+}
+
+impl PenRequest {
+    /// The request with its window-relative point moved to capture pixels.
+    /// `capture_rect` is the target window's screenshot crop.
+    fn relative_to_capture(
+        self,
+        capture_rect: (i32, i32, u32, u32),
+    ) -> std::result::Result<Self, String> {
+        match self {
+            PenRequest::Click { at, button, count } => Ok(PenRequest::Click {
+                at: window_relative_point(at, capture_rect, "click")?,
+                button,
+                count,
+            }),
+            PenRequest::Scroll { at, dx, dy } => Ok(PenRequest::Scroll {
+                at: window_relative_point(at, capture_rect, "scroll")?,
+                dx,
+                dy,
+            }),
+            PenRequest::Drag { .. } => {
+                Err("A background drag takes no relative coordinates.".to_string())
+            }
+        }
+    }
+}
+
+/// The point of a background click or scroll: in full capture pixels, or
+/// with relative=true from the target window's screenshot crop origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundPoint {
+    Capture(i32, i32),
+    WindowRelative(i32, i32),
+}
+
+impl BackgroundPoint {
+    fn coordinates(self) -> (i32, i32) {
+        match self {
+            BackgroundPoint::Capture(x, y) | BackgroundPoint::WindowRelative(x, y) => (x, y),
+        }
+    }
+}
+
+/// Checks the point a background click or scroll names, before any window
+/// is read. `unsupported` names a target form no background route takes.
+fn background_point(
+    action: &str,
+    (x, y): (Option<i32>, Option<i32>),
+    relative: bool,
+    unsupported: Option<&str>,
+    has_window_target: bool,
+) -> BackgroundResult<BackgroundPoint> {
+    if let Some(form) = unsupported {
+        return Err(BackgroundRefusal::NoRoute(format!(
+            "a background {action} takes x and y in screenshot capture pixels (or from the window screenshot's crop origin with relative=true), not {form}"
+        )));
+    }
+    let (Some(x), Some(y)) = (x, y) else {
+        return Err(BackgroundRefusal::NoRoute(format!(
+            "a background {action} needs x and y in screenshot capture pixels (or from the window screenshot's crop origin with relative=true)"
+        )));
+    };
+    if !relative {
+        return Ok(BackgroundPoint::Capture(x, y));
+    }
+    if !has_window_target {
+        return Err(BackgroundRefusal::Failed(format!(
+            "Nothing was sent: a relative background {action} needs a window target (window_id, pid, app_id, wm_class or window_title)."
+        )));
+    }
+    Ok(BackgroundPoint::WindowRelative(x, y))
+}
+
+/// The windows the virtual pen checks a point against, bottom to top.
+async fn pen_windows(
+    desktop: crate::virtual_pen::Desktop,
+) -> anyhow::Result<Vec<crate::windowing::types::WindowInfo>> {
+    match desktop {
+        crate::virtual_pen::Desktop::Gnome => {
+            crate::windowing::backends::gnome::extension_windows_stacked().await
+        }
+        // The indicator's overlay surfaces take no input (an empty input
+        // region), so they cover nothing.
+        crate::virtual_pen::Desktop::Kwin => {
+            Ok(crate::windowing::backends::kwin::windows_stacked()
+                .await?
+                .into_iter()
+                .filter(|window| !window.pid.is_some_and(is_indicator_process))
+                .collect())
+        }
+    }
+}
+
+/// What a pen or touch action did to the user's keyboard focus: the
+/// compositor focuses the window a tip press or a touch lands on.
+/// Whether pid runs this server's on-screen indicator.
+fn is_indicator_process(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+        exe.file_name()
+            .is_some_and(|name| name == "computer-use-linux-indicator")
+    })
+}
+
+fn pen_focus_sentence(before: Option<u64>, after: Option<Option<u64>>) -> String {
+    match after {
+        None => "The user's keyboard focus could not be read back.".to_string(),
+        Some(after) if after == before => "The user's keyboard focus did not move.".to_string(),
+        Some(Some(after)) => format!(
+            "The compositor gave window_id {after} keyboard focus{}, so the user's typing now goes there.",
+            before
+                .map(|before| format!(" (it was on window_id {before})"))
+                .unwrap_or_default()
+        ),
+        Some(None) => "The user's keyboard focus left the window it was on.".to_string(),
+    }
+}
+
+fn seat_focus_sentence(unchanged: Option<bool>) -> &'static str {
+    match unchanged {
+        Some(true) => "the user's keyboard focus did not move.",
+        Some(false) => {
+            "the user's keyboard focus changed during the call; check it before sending more."
+        }
+        None => "the user's keyboard focus could not be read back.",
+    }
+}
+
+/// What a pointer or keyboard call that may have asked for background
+/// delivery did to its window, for the post-action crop: focused input
+/// (including the fallback) raises it, a background route does not.
+fn background_target_raised(background: bool, report: Option<&BackgroundReport>) -> TargetRaised {
+    if report.map_or(background, |report| report.used) {
+        TargetRaised::No
+    } else {
+        TargetRaised::Yes
+    }
+}
+
+/// A reason as one sentence.
+fn as_sentence(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.ends_with(['.', '!', '?']) {
+        reason.to_string()
+    } else {
+        format!("{reason}.")
+    }
+}
+
+impl ComputerUseLinux {
+    /// A handle for a new MCP session: shared state, with its own one-time
+    /// background notice.
+    pub fn for_new_session(&self) -> Self {
+        Self {
+            background_notice_shown: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The first call in a server session that asked for background
+    /// delivery and has no route gets a notice and sends nothing. Every later
+    /// one goes through focused input (None here).
+    fn background_notice(
+        &self,
+        action: &str,
+        reason: &str,
+        received: Option<serde_json::Value>,
+    ) -> Option<(ActionOutput, BackgroundReport)> {
+        if self
+            .background_notice_shown
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        Some((
+            ActionOutput {
+                ok: false,
+                implemented: true,
+                action: action.to_string(),
+                message: format!(
+                    "Not sent: background delivery is not available here: {} {BACKGROUND_NOTICE}",
+                    as_sentence(reason)
+                ),
+                received,
+            },
+            BackgroundReport::notice(reason),
+        ))
+    }
+
+    /// Before focused input that stands in for an element route, give the
+    /// element its window's keyboard focus.
+    async fn focus_fallback_element(
+        &self,
+        fallback: &FocusFallback,
+    ) -> std::result::Result<(), String> {
+        let Some(object_ref) = fallback.element.as_deref() else {
+            return Ok(());
+        };
+        crate::atspi_tree::focus_element(object_ref)
+            .await
+            .map_err(|error| format!("Nothing was sent: no background route reaches the element, and giving it keyboard focus for normal input failed: {error:#}."))
+    }
+
+    /// Where focused input goes when a route cannot deliver: the same window
+    /// target; for a browser tab, the one window whose title contains the
+    /// tab's name; for an element, its window, with the element focused
+    /// first.
+    async fn focus_fallback(
+        &self,
+        route: &BackgroundRoute,
+        target: &WindowTarget,
+        background: &BackgroundKeyboardParams,
+        input: BackgroundInput<'_>,
+    ) -> std::result::Result<FocusFallback, String> {
+        match route {
+            BackgroundRoute::BrowserTab(tab) => {
+                let windows = list_windows()
+                    .await
+                    .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+                let needle = tab.to_lowercase();
+                let shows_tab = |window: &&WindowInfo| {
+                    window
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title.to_lowercase().contains(&needle))
+                };
+                let window = if target.has_target() {
+                    let window = resolve_window_target(&windows, target)
+                        .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+                    if !shows_tab(&window) {
+                        return Err(format!("Nothing was sent: no background route reaches the tab, and window_id {} does not show a tab titled like {tab:?}, so normal input could go to another tab.", window.window_id));
+                    }
+                    window
+                } else {
+                    let matches = windows.iter().filter(shows_tab).collect::<Vec<_>>();
+                    match matches.as_slice() {
+                        [window] => *window,
+                        [] => return Err(format!("Nothing was sent: no background route reaches the tab, and no window title contains {tab:?} for normal input; name the browser window or set {}.", crate::devtools::DEVTOOLS_ENV)),
+                        several => return Err(format!("Nothing was sent: no background route reaches the tab, and {} window titles contain {tab:?}; name the browser window.", several.len())),
+                    }
+                };
+                Ok(FocusFallback {
+                    target: WindowTarget {
+                        window_id: Some(window.window_id),
+                        ..WindowTarget::default()
+                    },
+                    element: None,
+                })
+            }
+            BackgroundRoute::Element => {
+                let identifier = trimmed_nonempty(background.element_identifier.as_deref());
+                self.check_element_snapshot(
+                    "background fallback",
+                    background.snapshot_id.as_deref(),
+                    identifier.is_none(),
+                )?;
+                // The purpose the route resolved the element with, so the
+                // fallback focuses the same node.
+                let purpose = match input {
+                    BackgroundInput::Text(_) => ElementResolvePurpose::SetValue,
+                    BackgroundInput::Key(_) => ElementResolvePurpose::Action,
+                };
+                let object_ref = self.resolve_object_ref(
+                    background.element_index,
+                    identifier,
+                    &background.selector(),
+                    purpose,
+                )?;
+                const NO_WINDOW: &str = "Nothing was sent: no background route reaches the element, and normal input needs the element's window; pass its window_id or pid.";
+                let window = if target.has_target() {
+                    target.clone()
+                } else if identifier.is_some() {
+                    return Err(NO_WINDOW.to_string());
+                } else {
+                    let snapshot = self
+                        .last_snapshot
+                        .lock()
+                        .map_err(|_| NO_WINDOW.to_string())?;
+                    match (snapshot.window_id, snapshot.pid) {
+                        (Some(window_id), _) => WindowTarget {
+                            window_id: Some(window_id),
+                            ..WindowTarget::default()
+                        },
+                        (None, Some(pid)) => WindowTarget {
+                            pid: Some(pid),
+                            ..WindowTarget::default()
+                        },
+                        (None, None) => return Err(NO_WINDOW.to_string()),
+                    }
+                };
+                Ok(FocusFallback {
+                    target: window,
+                    element: Some(object_ref),
+                })
+            }
+            _ => Ok(FocusFallback {
+                target: target.clone(),
+                element: None,
+            }),
+        }
+    }
+
+    /// Which background route serves the call, or why none does. Order:
+    /// element, browser tab, terminal, agent seat.
+    async fn background_route(
+        &self,
+        background: &BackgroundKeyboardParams,
+        target: &WindowTarget,
+    ) -> BackgroundResult<BackgroundRoute> {
+        let element = background.names_element();
+        let tab = background.browser_tab();
+        if element && tab.is_some() {
+            return Err(
+                "Nothing was sent: name an element or a browser_tab, not both."
+                    .to_string()
+                    .into(),
+            );
+        }
+        if element {
+            if target.has_terminal_target() {
+                return Err(
+                    "Nothing was sent: terminal selectors do not combine with an element target."
+                        .to_string()
+                        .into(),
+                );
+            }
+            return Ok(BackgroundRoute::Element);
+        }
+        if let Some(tab) = tab {
+            return Ok(BackgroundRoute::BrowserTab(tab.to_string()));
+        }
+        if let Some(tty) = target.tty.as_deref().filter(|tty| !tty.trim().is_empty()) {
+            return crate::background_input::tty_path(tty)
+                .map(|tty| BackgroundRoute::Terminal(tty, None))
+                .map_err(|error| format!("Nothing was sent: {error}.").into());
+        }
+        // A pid inside a tmux pane has no terminal window of its own; its
+        // stdin names the pane's tty.
+        if let Some(pid) = target
+            .terminal_pid
+            .filter(|_| target.terminal_command.is_none() && target.terminal_cwd.is_none())
+        {
+            if let Some(tty) = crate::background_input::process_tty(pid) {
+                return Ok(BackgroundRoute::Terminal(tty, None));
+            }
+        }
+        if !target.has_target() {
+            return Err(BackgroundRefusal::NoRoute(format!(
+                "the call names no element, browser_tab ({} set), terminal or window that background input can reach",
+                crate::devtools::DEVTOOLS_ENV
+            )));
+        }
+        let windows = list_windows()
+            .await
+            .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+        let window = resolve_window_target(&windows, target)
+            .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+        let seat = crate::agent_seat::availability();
+        match window.terminal.as_ref() {
+            Some(terminal) => {
+                let tty = crate::background_input::tty_path(&terminal.tty)
+                    .map_err(|error| format!("Nothing was sent: {error}."))?;
+                // A terminal no channel reaches still takes keys through the
+                // agent seat, like any other window.
+                if let Ok(kind) = seat {
+                    if seat_backend_matches(kind, window)
+                        && !crate::background_input::probe_terminal(&tty)
+                            .await
+                            .is_ok_and(|probe| probe.channel.is_some())
+                    {
+                        return Ok(BackgroundRoute::Seat(Box::new(window.clone()), kind));
+                    }
+                }
+                Ok(BackgroundRoute::Terminal(tty, window.pid))
+            }
+            None => match seat {
+                Ok(kind) if seat_backend_matches(kind, window) => {
+                    Ok(BackgroundRoute::Seat(Box::new(window.clone()), kind))
+                }
+                Ok(_) => Err(BackgroundRefusal::NoRoute(format!(
+                    "window_id {} comes from the {} window backend, which the agent seat cannot address",
+                    window.window_id, window.backend
+                ))),
+                Err(reason) => Err(BackgroundRefusal::NoRoute(format!(
+                    "window_id {} is not a terminal with a known tty. {reason}",
+                    window.window_id
+                ))),
+            },
+        }
+    }
+
+    /// Keys to a whole window through the agent's own keyboard focus.
+    async fn background_seat(
+        &self,
+        window: &WindowInfo,
+        kind: crate::agent_seat::SeatKind,
+        input: BackgroundInput<'_>,
+        input_guard: InputOperationGuard,
+    ) -> BackgroundResult<String> {
+        use crate::agent_seat::{self as seat, SeatKind};
+        let action = input.action();
+        let (shown, strokes) = match input {
+            BackgroundInput::Text(text) => (
+                text,
+                seat::text_strokes(text).map_err(BackgroundRefusal::NoRoute)?,
+            ),
+            BackgroundInput::Key(key) => {
+                let press = crate::hyprland_input::chord_to_key_press(key)
+                    .ok_or_else(|| "Unsupported key.".to_string())?;
+                (key, vec![seat::chord_stroke(&press)?])
+            }
+        };
+        // Hyprland's checks come before the indicator: a call they turn away
+        // sends nothing.
+        let hyprland_presses = if kind == SeatKind::HyprlandSendKeyState {
+            let presses = match input {
+                BackgroundInput::Text(text) => crate::hyprland_input::text_to_key_presses(text)
+                    .map_err(BackgroundRefusal::NoRoute)?,
+                BackgroundInput::Key(key) => vec![crate::hyprland_input::chord_to_key_press(key)
+                    .ok_or_else(|| "Unsupported key.".to_string())?],
+            };
+            match crate::windowing::backends::hyprland::devices_json().await {
+                Ok(json) if crate::hyprland_input::keymap_is_us(&json) => {}
+                Ok(_) => return Err(BackgroundRefusal::NoRoute("Hyprland background input maps keys for a US layout, and the active keymap is not US".to_string())),
+                Err(error) => return Err(format!("Nothing was sent: {error:#}").into()),
+            }
+            Some(presses)
+        } else {
+            None
+        };
+        // The user's focus is elsewhere, so whether the target's field is
+        // secret is unknown; the indicator masks what it shows.
+        if action == "press_key" {
+            self.indicator.keys(shown, true).await;
+        } else {
+            self.indicator.text(action, shown, true).await;
+        }
+        if let Some(presses) = hyprland_presses {
+            crate::windowing::backends::hyprland::send_key_events(window.window_id, &presses)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(format!(
+                "Sent {} key presses to window_id {} through Hyprland sendkeystate; the user's focus, cursor and workspace did not change.",
+                presses.len(),
+                window.window_id
+            ));
+        }
+        let count = strokes.len();
+        let report = seat::send_keys(kind, seat::SeatTarget::from(window), strokes, input_guard)
+            .await
+            .map_err(|error| seat_refusal(&error))?;
+        Ok(format!(
+            "Sent {count} keys to window_id {} through the agent seat {} ({}); {}",
+            window.window_id,
+            report.seat,
+            report.route.name(),
+            seat_focus_sentence(report.user_focus_unchanged)
+        ))
+    }
+
+    /// click or scroll with delivery "background": the agent seat's own
+    /// pointer moves, never the user's.
+    #[allow(clippy::too_many_arguments)]
+    async fn background_pointer(
+        &self,
+        action: &'static str,
+        point: (Option<i32>, Option<i32>),
+        relative: bool,
+        target: Option<WindowTarget>,
+        unsupported: Option<&'static str>,
+        input: impl FnOnce(f64, f64) -> crate::agent_seat::PointerInput,
+        received: Option<serde_json::Value>,
+        input_guard: impl Send + 'static,
+    ) -> BackgroundOutcome {
+        use crate::agent_seat::{self as seat, SeatKind};
+        let fail = |message: String| {
+            BackgroundOutcome::Done(action_result(action, Err(message), received.clone()), None)
+        };
+        let unavailable = |reason: String| BackgroundOutcome::Unavailable {
+            reason,
+            fallback: FocusFallback::default(),
+        };
+        let has_window_target = target.as_ref().is_some_and(WindowTarget::has_target);
+        let point = match background_point(action, point, relative, unsupported, has_window_target)
+        {
+            Ok(point) => point,
+            Err(BackgroundRefusal::NoRoute(reason)) => return unavailable(reason),
+            Err(BackgroundRefusal::Failed(message)) => return fail(message),
+        };
+        let relative = matches!(point, BackgroundPoint::WindowRelative(..));
+        if let Ok(desktop) = crate::virtual_pen::availability() {
+            let (x, y) = point.coordinates();
+            let request = match input(f64::from(x), f64::from(y)) {
+                seat::PointerInput::Click { button, count, .. } => PenRequest::Click {
+                    at: (x, y),
+                    button,
+                    count,
+                },
+                seat::PointerInput::Scroll { dx, dy, .. } => {
+                    PenRequest::Scroll { at: (x, y), dx, dy }
+                }
+            };
+            return self
+                .background_pen(
+                    desktop,
+                    action,
+                    request,
+                    relative,
+                    target,
+                    received,
+                    input_guard,
+                )
+                .await;
+        }
+        let kind = match seat::availability() {
+            Ok(SeatKind::HyprlandSendKeyState) => {
+                return unavailable("Hyprland has one seat and no second pointer; its background route (sendkeystate) sends keys only".to_string());
+            }
+            Ok(kind) => kind,
+            Err(reason) => return unavailable(reason),
+        };
+        // The point must land on a named window: the seat checks that the
+        // window is the one under the agent pointer before pressing.
+        let Some(target) = target.filter(|target| target.has_target()) else {
+            return unavailable(format!("a background {action} needs a window target (window_id, pid, app_id, wm_class or window_title) for the window under x and y"));
+        };
+        let window = match list_windows().await {
+            Ok(windows) => match resolve_window_target(&windows, &target) {
+                Ok(window) => window.clone(),
+                Err(error) => return fail(format!("Nothing was sent: {error:#}")),
+            },
+            // X11 without a window manager has no window list (wmctrl needs
+            // one); the seat itself checks that this window is the top-level
+            // under the agent pointer before it presses anything.
+            Err(_) if kind == SeatKind::X11Master && target.window_id.is_some() => WindowInfo {
+                window_id: target.window_id.unwrap_or_default(),
+                title: None,
+                app_id: None,
+                wm_class: None,
+                pid: None,
+                bounds: None,
+                workspace: None,
+                focused: false,
+                hidden: false,
+                client_type: None,
+                backend: crate::windowing::backends::x11::X11_BACKEND.to_string(),
+                terminal: None,
+            },
+            Err(error) => return fail(format!("Nothing was sent: {error:#}")),
+        };
+        if !seat_backend_matches(kind, &window) {
+            return unavailable(format!("window_id {} comes from the {} window backend, which the agent seat cannot address", window.window_id, window.backend));
+        }
+        let (x, y) = match point {
+            BackgroundPoint::Capture(x, y) => (x, y),
+            BackgroundPoint::WindowRelative(x, y) => match self
+                .window_coordinate_map(&window)
+                .await
+                .and_then(|map| window_relative_point((x, y), map.capture_rect, action))
+            {
+                Ok(point) => point,
+                Err(message) => return fail(format!("Nothing was sent: {message}")),
+            },
+        };
+        self.indicator.action(action).await;
+        match seat::send_pointer(kind, seat::SeatTarget::from(&window), input(f64::from(x), f64::from(y)), input_guard).await {
+            Ok(report) => BackgroundOutcome::Done(
+                successful_action_with_focus(
+                    action,
+                    &format!(
+                        "Sent the {action} at ({x}, {y}) through the agent seat {}'s pointer; the user's pointer did not move, and {}",
+                        report.seat,
+                        seat_focus_sentence(report.user_focus_unchanged)
+                    ),
+                    received,
+                    None,
+                ),
+                Some(kind.name().to_string()),
+            ),
+            Err(error) => match seat_refusal(&error) {
+                BackgroundRefusal::NoRoute(reason) => unavailable(reason),
+                BackgroundRefusal::Failed(message) => fail(message),
+            },
+        }
+    }
+
+    /// click, drag or scroll with delivery "background" on GNOME: a virtual
+    /// pen clicks and drags, a virtual touchscreen pans, and the user's mouse
+    /// pointer stays where it is. The point must be on the target window,
+    /// with no window stacked above it there.
+    #[allow(clippy::too_many_arguments)]
+    async fn background_pen(
+        &self,
+        desktop: crate::virtual_pen::Desktop,
+        action: &'static str,
+        request: PenRequest,
+        relative: bool,
+        target: Option<WindowTarget>,
+        received: Option<serde_json::Value>,
+        input_guard: impl Send + 'static,
+    ) -> BackgroundOutcome {
+        use crate::virtual_pen::{self as pen, Gesture, PenButton, PenError};
+        let fail = |message: String| {
+            BackgroundOutcome::Done(action_result(action, Err(message), received.clone()), None)
+        };
+        let unavailable = |reason: String| BackgroundOutcome::Unavailable {
+            reason,
+            fallback: FocusFallback::default(),
+        };
+        let Some(target) = target.filter(|target| target.has_target()) else {
+            return unavailable(format!("a background {action} needs a window target (window_id, pid, app_id, wm_class or window_title) for the window under the point"));
+        };
+        // Before the extension: GNOME Shell turns extensions off on the lock
+        // screen, and focused input must not stand in there either.
+        if pen::screen_locked(desktop).await {
+            return fail("Nothing was sent: the screen is locked.".to_string());
+        }
+        if desktop == pen::Desktop::Kwin {
+            if let Some(reason) = pen::kwin_blocker().await {
+                return fail(format!("Nothing was sent: {reason}."));
+            }
+        }
+        let windows = match pen_windows(desktop).await {
+            Ok(windows) => windows,
+            Err(error) => {
+                return unavailable(match desktop {
+                    pen::Desktop::Gnome => format!("the virtual pen checks which window is under the point through the computer-use-linux GNOME Shell extension, which did not answer ({error:#}); run setup_window_targeting"),
+                    pen::Desktop::Kwin => format!("the virtual pen checks which window is under the point through KWin scripting, which did not answer ({error:#})"),
+                })
+            }
+        };
+        let window = match resolve_window_target(&windows, &target) {
+            Ok(window) => window.clone(),
+            Err(error) => {
+                // KWin's list holds only what the user can see; say why a
+                // window KWin has is not in it.
+                if desktop == pen::Desktop::Kwin {
+                    if let Ok(all) = crate::windowing::backends::kwin::list_windows().await {
+                        if let Ok(window) = resolve_window_target(&all, &target) {
+                            if !windows
+                                .iter()
+                                .any(|shown| shown.window_id == window.window_id)
+                            {
+                                return fail(format!("Nothing was sent: window_id {} is minimized, hidden, or not on the desktop and activity the user sees.", window.window_id));
+                            }
+                        }
+                    }
+                }
+                return fail(format!("Nothing was sent: {error:#}"));
+            }
+        };
+        // A window-relative point is measured from the crop the window
+        // screenshot shows; the checks below see it in capture pixels.
+        let request = if relative {
+            match self
+                .window_coordinate_map(&window)
+                .await
+                .and_then(|map| request.relative_to_capture(map.capture_rect))
+            {
+                Ok(request) => request,
+                Err(message) => return fail(format!("Nothing was sent: {message}")),
+            }
+        } else {
+            request
+        };
+        let cached = self.desktop_size.lock().ok().and_then(|guard| *guard);
+        let capture = match cached {
+            Some(size) => size,
+            None => match raw_capture_size().await {
+                Some((width, height)) => {
+                    self.cache_desktop_size(width, height);
+                    (width, height)
+                }
+                None => return fail(
+                    "Nothing was sent: the screenshot size is unknown; take a screenshot first."
+                        .to_string(),
+                ),
+            },
+        };
+        let monitors = match desktop {
+            pen::Desktop::Gnome => pen::current_monitors().await,
+            pen::Desktop::Kwin => pen::kwin_monitors().await,
+        };
+        let monitors = match monitors {
+            Ok(monitors) => monitors,
+            Err(error) => {
+                return unavailable(format!(
+                    "the compositor's monitor layout could not be read: {error:#}"
+                ))
+            }
+        };
+        let check = |windows: &[crate::windowing::types::WindowInfo], point| match desktop {
+            pen::Desktop::Gnome => pen::check_point_on_target(windows, window.window_id, point),
+            pen::Desktop::Kwin => {
+                pen::check_point_on_visible_target(windows, window.window_id, point)
+            }
+        };
+        let layout = match pen::Layout::new(monitors, capture) {
+            Ok(layout) => layout,
+            Err(error) => return fail(format!("Nothing was sent: {}", as_sentence(&error))),
+        };
+        let on_target = |(x, y): (i32, i32)| {
+            let point = layout.logical_point(x, y);
+            check(&windows, point)
+                .map(|rect| (point, rect))
+                .map_err(|error| format!("Nothing was sent: {}", as_sentence(&error)))
+        };
+        let (gesture, route, shown) = match request {
+            PenRequest::Click { at, button, count } => {
+                let (point, _) = match on_target(at) {
+                    Ok(found) => found,
+                    Err(message) => return fail(message),
+                };
+                let button = match button {
+                    crate::agent_seat::PointerButton::Left => PenButton::Tip,
+                    crate::agent_seat::PointerButton::Right => PenButton::Upper,
+                    crate::agent_seat::PointerButton::Middle => PenButton::Lower,
+                };
+                (
+                    Gesture::Click {
+                        at: point,
+                        button,
+                        count,
+                    },
+                    desktop.pen_route(),
+                    format!("the {action} at ({}, {}) through a virtual pen", at.0, at.1),
+                )
+            }
+            PenRequest::Drag { start, end } => {
+                let (first, _) = match on_target(start) {
+                    Ok(found) => found,
+                    Err(message) => return fail(message),
+                };
+                if let Err(message) = on_target(end) {
+                    return fail(format!(
+                        "{message} A background drag stays inside one window."
+                    ));
+                }
+                let path = std::iter::once(first)
+                    .chain(
+                        crate::pointer_path::drag_points(start, end)
+                            .map(|(x, y)| layout.logical_point(x, y)),
+                    )
+                    .collect();
+                (
+                    Gesture::Drag { path },
+                    desktop.pen_route(),
+                    format!(
+                        "the drag from ({}, {}) to ({}, {}) through a virtual pen",
+                        start.0, start.1, end.0, end.1
+                    ),
+                )
+            }
+            PenRequest::Scroll { at, dx, dy } => {
+                let (point, rect) = match on_target(at) {
+                    Ok(found) => found,
+                    Err(message) => return fail(message),
+                };
+                let Some(monitor) = layout.monitor_at(point) else {
+                    return fail("Nothing was sent: no monitor holds the point.".to_string());
+                };
+                // A touchscreen maps to one monitor and the compositor turns
+                // it by that monitor's transform; the pan's device values
+                // undo the turn, so it must be known.
+                if desktop.touch_turn(monitor.transform).is_none() {
+                    return unavailable(match desktop {
+                        pen::Desktop::Kwin => "a background scroll pans with a virtual touchscreen, and the rotation of the output under the point could not be read (kscreen-doctor -j)".to_string(),
+                        pen::Desktop::Gnome => "a background scroll pans with a virtual touchscreen, and the rotation of the monitor under the point is not one mutter reports".to_string(),
+                    });
+                }
+                // Scrolling down moves the content up: the finger moves up.
+                let motion = (
+                    -f64::from(dx) * pen::PAN_PER_NOTCH,
+                    -f64::from(dy) * pen::PAN_PER_NOTCH,
+                );
+                let strokes =
+                    match pen::pan_strokes(point, motion, &pen::pan_bounds(&rect, &monitor.rect)) {
+                        Ok(strokes) => strokes,
+                        Err(error) => {
+                            return fail(format!("Nothing was sent: {}", as_sentence(&error)))
+                        }
+                    };
+                // Every stroke ends on the target too, with nothing above it.
+                for (_, end) in &strokes {
+                    if let Err(error) = check(&windows, *end) {
+                        return fail(format!(
+                            "Nothing was sent: the pan would end off the target: {}",
+                            as_sentence(&error)
+                        ));
+                    }
+                }
+                let distance: f64 = strokes
+                    .iter()
+                    .map(|(from, to)| (to.0 - from.0).abs() + (to.1 - from.1).abs())
+                    .sum();
+                let count = strokes.len();
+                (
+                    Gesture::Pan { strokes },
+                    desktop.touch_route(),
+                    format!(
+                        "the scroll at ({}, {}) as a {distance:.0} px touch pan in {count} stroke{} through a virtual touchscreen",
+                        at.0,
+                        at.1,
+                        if count == 1 { "" } else { "s" }
+                    ),
+                )
+            }
+        };
+        self.indicator.action(action).await;
+        let focused_before = windows
+            .iter()
+            .find(|window| window.focused)
+            .map(|window| window.window_id);
+        let sent = tokio::task::spawn_blocking(move || {
+            let _hold = input_guard;
+            pen::perform(&gesture, &layout, desktop)
+        })
+        .await;
+        match sent {
+            Err(error) => fail(format!("The virtual pen task failed: {error}")),
+            Ok(Err(PenError::NoRoute(reason))) => unavailable(reason),
+            Ok(Err(PenError::NotSent(message))) => fail(format!(
+                "Nothing was sent through the virtual pen: {}",
+                as_sentence(&message)
+            )),
+            Ok(Err(PenError::Partial(message))) => fail(format!(
+                "Input through the virtual pen stopped partway and may have been partly delivered; re-observe the target before retrying: {}",
+                as_sentence(&message)
+            )),
+            Ok(Ok(())) => {
+                let focused_after = pen_windows(desktop)
+                    .await
+                    .ok()
+                    .map(|windows| {
+                        windows
+                            .iter()
+                            .find(|window| window.focused)
+                            .map(|window| window.window_id)
+                    });
+                let focus = pen_focus_sentence(focused_before, focused_after);
+                let limits = if route == desktop.touch_route() {
+                    "A touch pan scrolls only where the app pans on touch; re-observe to confirm."
+                } else {
+                    "An app without tablet support does not see pen input; re-observe to confirm."
+                };
+                BackgroundOutcome::Done(
+                    successful_action_with_focus(
+                        action,
+                        &format!(
+                            "Sent {shown}; the user's mouse pointer did not move. {focus} {limits}"
+                        ),
+                        received,
+                        None,
+                    ),
+                    Some(route.to_string()),
+                )
+            }
+        }
+    }
+
+    /// type_text or press_key with delivery "background": never focuses a
+    /// window. When no route serves the target, it says why and where
+    /// focused input would go instead.
+    async fn dispatch_background_keyboard(
+        &self,
+        input: BackgroundInput<'_>,
+        target: &WindowTarget,
+        background: &BackgroundKeyboardParams,
+        received: Option<serde_json::Value>,
+    ) -> BackgroundOutcome {
+        let action = input.action();
+        let fail = |message: String| {
+            BackgroundOutcome::Done(action_result(action, Err(message), received.clone()), None)
+        };
+        let chord = match input {
+            BackgroundInput::Key(key) => match key_chord(key)
+                .and_then(|_| crate::hyprland_input::chord_to_key_press(key))
+            {
+                Some(press) => Some(crate::background_input::Chord::from_key_press(&press)),
+                None => return fail("Unsupported key. Use names like Enter, Escape, Tab, ArrowLeft, Super, Ctrl+L, or a single US keyboard letter/digit.".to_string()),
+            },
+            BackgroundInput::Text(_) => None,
+        };
+        let route = match self.background_route(background, target).await {
+            Ok(route) => route,
+            Err(BackgroundRefusal::Failed(message)) => return fail(message),
+            Err(BackgroundRefusal::NoRoute(reason)) => {
+                return self.unavailable(
+                    action,
+                    reason,
+                    FocusFallback {
+                        target: target.clone(),
+                        element: None,
+                    },
+                    received,
+                )
+            }
+        };
+        let result = match (&route, input, chord) {
+            (BackgroundRoute::Element, BackgroundInput::Text(text), _) => {
+                self.background_element_text(text, target, background).await
+            }
+            (BackgroundRoute::Element, BackgroundInput::Key(key), Some(chord)) => {
+                match self
+                    .background_element_key(key, &chord, target, background, received.clone())
+                    .await
+                {
+                    Ok(output) => {
+                        let route = output.ok.then(|| route.name());
+                        return BackgroundOutcome::Done(output, route);
+                    }
+                    Err(reason) => Err(BackgroundRefusal::NoRoute(reason)),
+                }
+            }
+            (BackgroundRoute::BrowserTab(tab), input, chord) => {
+                self.background_browser_tab(tab, input, chord.as_ref())
+                    .await
+            }
+            (BackgroundRoute::Terminal(tty, owner), input, chord) => {
+                self.background_terminal(tty, *owner, input, chord.as_ref())
+                    .await
+            }
+            (BackgroundRoute::Seat(window, kind), input, _) => {
+                let input_guard = InputOperationGuard::new(
+                    Arc::clone(&self.input_operation_lock).lock_owned().await,
+                );
+                self.background_seat(window, *kind, input, input_guard)
+                    .await
+            }
+            (BackgroundRoute::Element, BackgroundInput::Key(_), None) => {
+                Err("Unsupported key.".to_string().into())
+            }
+        };
+        match result {
+            Ok(message) => BackgroundOutcome::Done(
+                successful_action_with_focus(action, &message, received, None),
+                Some(route.name()),
+            ),
+            Err(BackgroundRefusal::Failed(message)) => fail(message),
+            Err(BackgroundRefusal::NoRoute(reason)) => {
+                match self.focus_fallback(&route, target, background, input).await {
+                    Ok(fallback) => self.unavailable(action, reason, fallback, received),
+                    // Neither route reaches the target: say why there is no
+                    // background route too.
+                    Err(message) => fail(format!(
+                        "{message} No background route: {}",
+                        as_sentence(&reason)
+                    )),
+                }
+            }
+        }
+    }
+
+    /// No route serves the call. With Hyprland background mode on, focused
+    /// input to a window target is the same sendkeystate route, so the call
+    /// fails instead.
+    fn unavailable(
+        &self,
+        action: &str,
+        reason: String,
+        fallback: FocusFallback,
+        received: Option<serde_json::Value>,
+    ) -> BackgroundOutcome {
+        if hyprland_background_applies(&fallback.target) {
+            return BackgroundOutcome::Done(
+                action_result(
+                    action,
+                    Err(format!(
+                        "Nothing was sent: {} Hyprland background mode (COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND) is on, so normal input to a window goes through the same sendkeystate route.",
+                        as_sentence(&reason)
+                    )),
+                    received,
+                ),
+                None,
+            );
+        }
+        BackgroundOutcome::Unavailable { reason, fallback }
+    }
+
+    fn background_element_target(target: &WindowTarget) -> ElementActionTarget {
+        ElementActionTarget {
+            window_id: target.window_id,
+            pid: target.pid,
+            app_id: target.app_id.clone(),
+            wm_class: target.wm_class.clone(),
+            window_title: target.title.clone(),
+        }
+    }
+
+    /// The cached node an element_index or selector names, for its role.
+    fn background_cached_node(
+        &self,
+        background: &BackgroundKeyboardParams,
+    ) -> Option<AccessibilityNode> {
+        if trimmed_nonempty(background.element_identifier.as_deref()).is_some() {
+            return None;
+        }
+        self.resolve_cached_node(
+            background.element_index,
+            &background.selector(),
+            ElementResolvePurpose::SetValue,
+        )
+        .ok()
+    }
+
+    async fn background_element_text(
+        &self,
+        text: &str,
+        target: &WindowTarget,
+        background: &BackgroundKeyboardParams,
+    ) -> BackgroundResult<String> {
+        let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let identifier = trimmed_nonempty(background.element_identifier.as_deref());
+        self.check_element_snapshot(
+            "type_text",
+            background.snapshot_id.as_deref(),
+            identifier.is_none(),
+        )?;
+        self.check_element_action_target(
+            &Self::background_element_target(target),
+            background.element_index,
+            identifier,
+            &background.selector(),
+            ElementResolvePurpose::SetValue,
+        )
+        .await?;
+        let object_ref = self.resolve_object_ref(
+            background.element_index,
+            identifier,
+            &background.selector(),
+            ElementResolvePurpose::SetValue,
+        )?;
+        // Mask unless the snapshot shows a field that is not a password.
+        let secret = self
+            .background_cached_node(background)
+            .is_none_or(|node| crate::indicator::is_secret_role(&node.role));
+        self.indicator.text("type_text", text, secret).await;
+        let insert = crate::atspi_tree::insert_text_into_element(&object_ref, text).await;
+        background_element_text_result(text, insert)
+    }
+
+    /// A key to a named element as the AT-SPI action it means. Err holds why
+    /// the key has no action there (no route; nothing was sent).
+    async fn background_element_key(
+        &self,
+        key: &str,
+        chord: &crate::background_input::Chord,
+        target: &WindowTarget,
+        background: &BackgroundKeyboardParams,
+        received: Option<serde_json::Value>,
+    ) -> std::result::Result<ActionOutput, String> {
+        let fail = |message: String| action_result("press_key", Err(message), received.clone());
+        let identifier = trimmed_nonempty(background.element_identifier.as_deref());
+        if let Err(message) = self.check_element_snapshot(
+            "press_key",
+            background.snapshot_id.as_deref(),
+            identifier.is_none(),
+        ) {
+            return Ok(fail(message));
+        }
+        // The element must belong to the window the call names, as for
+        // text: a key with no action falls back to that window.
+        if let Err(message) = self
+            .check_element_action_target(
+                &Self::background_element_target(target),
+                background.element_index,
+                identifier,
+                &background.selector(),
+                ElementResolvePurpose::Action,
+            )
+            .await
+        {
+            return Ok(fail(message));
+        }
+        let (role, states, actions) = match identifier {
+            Some(identifier) => {
+                match crate::atspi_tree::element_role_states_actions(identifier).await {
+                    Ok(described) => described,
+                    Err(error) => return Ok(fail(format!("Nothing was sent: {error:#}"))),
+                }
+            }
+            None => match self.resolve_cached_node(
+                background.element_index,
+                &background.selector(),
+                ElementResolvePurpose::Action,
+            ) {
+                Ok(node) => (
+                    node.role,
+                    node.states,
+                    node.actions.into_iter().map(|action| action.name).collect(),
+                ),
+                Err(message) => return Ok(fail(message)),
+            },
+        };
+        let action_name =
+            crate::background_input::element_key_action(chord, &role, &states, &actions)?;
+        self.indicator.keys(key, false).await;
+        let params = ActionParams {
+            element_index: background.element_index,
+            snapshot_id: background.snapshot_id.clone(),
+            element_identifier: background.element_identifier.clone(),
+            role: background.role.clone(),
+            name: background.name.clone(),
+            text: None,
+            states: background.states.clone(),
+            action: Some(action_name.clone()),
+            target: Self::background_element_target(target),
+            capture: PostActionCaptureParams::default(),
+        };
+        let (Json(mut output), _) = self
+            .perform_element_action(&params, Some(&action_name))
+            .await;
+        output.action = "press_key".to_string();
+        output.received = received;
+        if output.ok {
+            output.message = format!(
+                "{key} on the {role} ran its AT-SPI {action_name:?} action without keyboard focus; focus did not move. {}",
+                output.message
+            );
+        }
+        Ok(output)
+    }
+
+    async fn background_browser_tab(
+        &self,
+        selector: &str,
+        input: BackgroundInput<'_>,
+        chord: Option<&crate::background_input::Chord>,
+    ) -> BackgroundResult<String> {
+        if let Some(chord) = chord {
+            crate::devtools::key_supported(chord).map_err(BackgroundRefusal::NoRoute)?;
+        }
+        let port = crate::devtools::configured_port().map_err(BackgroundRefusal::NoRoute)?;
+        let tabs = crate::devtools::list_tabs(port)
+            .await
+            .map_err(|error| BackgroundRefusal::NoRoute(format!("{error:#}")))?;
+        let tab = crate::devtools::select_tab(&tabs, selector)
+            .map_err(|error| format!("Nothing was sent: {error}."))?
+            .clone();
+        let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let place = format!("tab {} ({:?})", tab.id, tab.title);
+        let result = match (input, chord) {
+            (BackgroundInput::Text(text), _) => {
+                // The tab's field is unknown until DevTools reads it.
+                self.indicator.text("type_text", text, true).await;
+                match crate::devtools::insert_text(port, &tab, text).await {
+                    Ok(crate::devtools::TabTextOutcome::Verified { field }) => Ok(format!(
+                        "Inserted through DevTools Input.insertText into the focused {field} of {place}, which reads it back at the caret with the rest unchanged. OS keyboard focus did not move."
+                    )),
+                    Ok(crate::devtools::TabTextOutcome::PasswordVerified) => Ok(format!(
+                        "Inserted through DevTools Input.insertText into the focused password field of {place}; it reads back as expected. OS keyboard focus did not move."
+                    )),
+                    Ok(crate::devtools::TabTextOutcome::Unverified { field }) => Ok(format!(
+                        "Inserted through DevTools Input.insertText into the focused {field} of {place}; a contenteditable element is not read back, so re-observe it. OS keyboard focus did not move."
+                    )),
+                    Err(error) => Err(format!("{place}: {error}.")),
+                }
+            }
+            (BackgroundInput::Key(key), Some(chord)) => {
+                self.indicator.keys(key, false).await;
+                crate::devtools::press_key(port, &tab, chord)
+                    .await
+                    .map(|field| format!(
+                        "Sent {key} through DevTools Input.dispatchKeyEvent to {field} in {place}. Browser shortcuts handled outside the page do not run this way. OS keyboard focus did not move."
+                    ))
+                    .map_err(|error| format!("{place}: {error}."))
+            }
+            (BackgroundInput::Key(_), None) => Err("Unsupported key.".to_string()),
+        };
+        result.map_err(BackgroundRefusal::Failed)
+    }
+
+    async fn background_terminal(
+        &self,
+        tty: &Path,
+        owner: Option<u32>,
+        input: BackgroundInput<'_>,
+        chord: Option<&crate::background_input::Chord>,
+    ) -> BackgroundResult<String> {
+        use crate::background_input as bg;
+        let probe = bg::probe_terminal(tty)
+            .await
+            .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+        if let Some(owner) = owner {
+            let held = probe
+                .emulator
+                .as_ref()
+                .is_some_and(|(_, holder)| bg::is_same_or_descendant(*holder, owner));
+            if !held {
+                return Err(format!(
+                    "Nothing was sent: the window's terminal (pid {owner}) does not hold the pty master of {} as this server sees it, so the tty may belong to another devpts instance, such as a container's. Pass the tty of a terminal on this host.",
+                    tty.display(),
+                )
+                .into());
+            }
+        }
+        let Some(channel) = probe.channel.as_ref() else {
+            return Err(BackgroundRefusal::NoRoute(probe.refusal(tty)));
+        };
+        let route = channel.describe();
+        if let Some(chord) = chord {
+            bg::terminal_key_supported(channel, chord).map_err(|reason| {
+                BackgroundRefusal::NoRoute(format!("{route} on {}: {reason}", tty.display()))
+            })?;
+        }
+        let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let result = match (input, chord) {
+            (BackgroundInput::Text(text), _) => {
+                self.indicator.text("type_text", text, false).await;
+                bg::terminal_send_text(channel, tty, text)
+                    .await
+                    .map_err(|error| format!("{route} on {}: {error:#}", tty.display()))
+                    .map(|()| format!(
+                        "Sent to the program on {} through {route}. The terminal window was not focused. Terminal contents were not verified; re-observe before retrying.",
+                        tty.display()
+                    ))
+            }
+            (BackgroundInput::Key(key), Some(chord)) => {
+                self.indicator.keys(key, false).await;
+                bg::terminal_send_key(channel, tty, chord)
+                    .await
+                    .map_err(|error| format!("{route} on {}: {error}", tty.display()))
+                    .map(|sent| format!(
+                        "Sent {key} (as {sent}) to the program on {} through {route}. The terminal window was not focused.",
+                        tty.display()
+                    ))
+            }
+            (BackgroundInput::Key(_), None) => Err("Unsupported key.".to_string()),
+        };
+        result.map_err(BackgroundRefusal::Failed)
+    }
+}
+
+/// The background type_text result for an AT-SPI insert into a named element.
+/// An element AT-SPI cannot insert into has no route (nothing was sent).
+fn background_element_text_result(
+    text: &str,
+    insert: Result<FocusedTextInsert>,
+) -> BackgroundResult<String> {
+    const MAY_HAVE_CHANGED: &str = "The field may have changed; re-observe it before retrying.";
+    let failed = |message: String| Err(BackgroundRefusal::Failed(message));
+    match insert {
+        Ok(FocusedTextInsert::Verified { role, .. }) => Ok(format!(
+            "Inserted through AT-SPI EditableText into the named {role} without focusing it; it reads back the text at the insertion point with the rest unchanged. Keyboard focus did not move."
+        )),
+        Ok(FocusedTextInsert::PasswordUnverifiable) => Ok(
+            "Inserted through AT-SPI EditableText into the named password field without focusing it; its contents cannot be read back to verify. Keyboard focus did not move.".to_string(),
+        ),
+        Ok(FocusedTextInsert::NotEditable(reason)) => Err(BackgroundRefusal::NoRoute(reason)),
+        Ok(FocusedTextInsert::PasswordField) => Err(BackgroundRefusal::NoRoute(
+            "the element is a password field AT-SPI cannot insert into".to_string(),
+        )),
+        Ok(FocusedTextInsert::Mismatch {
+            expected_count,
+            read_count,
+            read_text,
+            read_truncated,
+        }) => failed(format!(
+            "AT-SPI took the insert, but the field does not read it back: expected {text:?} at the insertion point, the rest unchanged, and {expected_count} characters in all; read {read_text:?}{} at the insertion point and {read_count} characters. {MAY_HAVE_CHANGED}",
+            if read_truncated { " (first part)" } else { "" }
+        )),
+        Ok(FocusedTextInsert::ReadbackFailed) => failed(format!(
+            "AT-SPI took the insert, but reading the field back failed. {MAY_HAVE_CHANGED}"
+        )),
+        Ok(FocusedTextInsert::ReadbackTimedOut) => failed(format!(
+            "AT-SPI took the insert, but reading the field back timed out. {MAY_HAVE_CHANGED}"
+        )),
+        Ok(FocusedTextInsert::EditFailed {
+            reason,
+            may_have_changed,
+        }) => failed(format!(
+            "AT-SPI insert failed: {reason}. {}",
+            if may_have_changed {
+                MAY_HAVE_CHANGED
+            } else {
+                "No text was changed."
+            }
+        )),
+        Err(error) => failed(format!("Nothing was sent: {error:#}.")),
+    }
 }
 
 /// Whether targeted keyboard input goes through Hyprland background mode,
@@ -10063,6 +13019,74 @@ fn root_monitor_rects(monitors: &[(i32, i32, i32, i32)]) -> Option<Vec<(i64, i64
     )
 }
 
+/// A monitor's (left, top, right, bottom) edges in capture pixels.
+type MonitorEdges = (i64, i64, i64, i64);
+
+/// Monitor rectangles in reading order: monitors
+/// whose vertical ranges overlap form a row, rows go top to bottom and each
+/// row left to right. A row of monitors that are not top-aligned, such as a
+/// laptop panel bottom-aligned beside a taller external display, is still
+/// numbered left to right.
+fn monitors_in_reading_order(monitors: &[MonitorEdges]) -> Vec<MonitorEdges> {
+    let mut by_top = monitors.to_vec();
+    by_top.sort_by_key(|&(left, top, _, _)| (top, left));
+    // Each row with the lowest bottom edge of its monitors. A monitor joins
+    // the row when it overlaps it by more than 1 px: `monitor_rects_in_capture`
+    // rounds edges outward, so stacked monitors on a scaled capture can share
+    // 1 px at their common edge.
+    let mut rows: Vec<(i64, Vec<MonitorEdges>)> = Vec::new();
+    for monitor in by_top {
+        match rows.last_mut() {
+            Some((row_bottom, row)) if monitor.1 + 1 < *row_bottom => {
+                *row_bottom = (*row_bottom).max(monitor.3);
+                row.push(monitor);
+            }
+            _ => rows.push((monitor.3, vec![monitor])),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|(_, mut row)| {
+            row.sort_by_key(|&(left, top, _, _)| (left, top));
+            row
+        })
+        .collect()
+}
+
+/// Monitor `index` of a capture, as a crop rectangle (x, y, width, height)
+/// clipped to the capture. `monitors` are (left, top, right, bottom) capture
+/// pixels; they are numbered in reading order (`monitors_in_reading_order`),
+/// so the order does not depend on how the compositor lists them.
+fn monitor_crop_rect(
+    monitors: &[(i64, i64, i64, i64)],
+    index: u32,
+    (capture_width, capture_height): (u32, u32),
+) -> std::result::Result<(i32, i32, u32, u32), String> {
+    let ordered = monitors_in_reading_order(monitors);
+    let count = ordered.len();
+    let &(left, top, right, bottom) = usize::try_from(index)
+        .ok()
+        .and_then(|index| ordered.get(index))
+        .ok_or_else(|| {
+            format!(
+                "monitor {index} does not exist; this desktop has {count} (0 to {})",
+                count.saturating_sub(1)
+            )
+        })?;
+    let left = left.clamp(0, i64::from(capture_width));
+    let top = top.clamp(0, i64::from(capture_height));
+    let right = right.clamp(left, i64::from(capture_width));
+    let bottom = bottom.clamp(top, i64::from(capture_height));
+    if right <= left || bottom <= top {
+        return Err(format!("monitor {index} is outside the capture"));
+    }
+    Ok((
+        left as i32,
+        top as i32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    ))
+}
+
 fn point_on_capture_monitor(monitors: &[(i64, i64, i64, i64)], x: i32, y: i32) -> bool {
     let (x, y) = (i64::from(x), i64::from(y));
     monitors
@@ -10105,6 +13129,17 @@ fn window_crop_rect(bounds: &crate::windowing::WindowBounds) -> Option<(i32, i32
     Some((x, y, bounds.width, bounds.height))
 }
 
+/// The target form of a click that no background route takes.
+fn background_click_unsupported(params: &ClickParams) -> Option<&'static str> {
+    if params.coordinate_space != ClickCoordinateSpace::default() {
+        Some("coordinate_space=\"atspi\"")
+    } else if click_resolves_cached_element(params) {
+        Some("an element")
+    } else {
+        None
+    }
+}
+
 fn validate_click_coordinate_space(params: &ClickParams) -> std::result::Result<(), String> {
     if params.coordinate_space == ClickCoordinateSpace::Capture {
         return Ok(());
@@ -10130,31 +13165,42 @@ fn apply_window_relative_click_coordinates(
     params: &mut ClickParams,
     capture_rect: (i32, i32, u32, u32),
 ) -> std::result::Result<(), String> {
-    let (relative_x, relative_y) = params
+    let point = params
         .x
         .zip(params.y)
         .ok_or_else(|| "Relative coordinate clicks require both x and y.".to_string())?;
-    let (origin_x, origin_y, width, height) = capture_rect;
-    if width == 0 || height == 0 {
-        return Err(
-            "Relative coordinate clicks require non-empty target-window bounds.".to_string(),
-        );
-    }
-    if relative_x < 0 || relative_y < 0 {
-        return Err("Relative click coordinates must be inside target-window bounds.".to_string());
-    }
-    if relative_x as u32 >= width || relative_y as u32 >= height {
-        return Err("Relative click coordinates must be inside target-window bounds.".to_string());
-    }
-    let x = origin_x
-        .checked_add(relative_x)
-        .ok_or_else(|| "Relative click x coordinate overflowed.".to_string())?;
-    let y = origin_y
-        .checked_add(relative_y)
-        .ok_or_else(|| "Relative click y coordinate overflowed.".to_string())?;
+    let (x, y) = window_relative_point(point, capture_rect, "click")?;
     params.x = Some(x);
     params.y = Some(y);
     Ok(())
+}
+
+/// A point measured from a window screenshot's crop origin, moved to full
+/// capture pixels. `capture_rect` is that crop; the point must be inside it.
+fn window_relative_point(
+    (relative_x, relative_y): (i32, i32),
+    capture_rect: (i32, i32, u32, u32),
+    action: &str,
+) -> std::result::Result<(i32, i32), String> {
+    let (origin_x, origin_y, width, height) = capture_rect;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Relative {action} coordinates require non-empty target-window bounds."
+        ));
+    }
+    if relative_x < 0 || relative_y < 0 || relative_x as u32 >= width || relative_y as u32 >= height
+    {
+        return Err(format!(
+            "Relative {action} coordinates must be inside target-window bounds."
+        ));
+    }
+    let x = origin_x
+        .checked_add(relative_x)
+        .ok_or_else(|| format!("Relative {action} x coordinate overflowed."))?;
+    let y = origin_y
+        .checked_add(relative_y)
+        .ok_or_else(|| format!("Relative {action} y coordinate overflowed."))?;
+    Ok((x, y))
 }
 
 /// Point a window-targeted scroll at the centre of the resolved window when
@@ -10180,22 +13226,13 @@ fn apply_window_relative_scroll_coordinates(
     params: &mut ScrollParams,
     capture_rect: (i32, i32, u32, u32),
 ) -> std::result::Result<(), String> {
-    let (relative_x, relative_y) = params
+    let point = params
         .x
         .zip(params.y)
         .ok_or_else(|| "Relative scroll coordinates require both x and y.".to_string())?;
-    let (origin_x, origin_y, width, height) = capture_rect;
-    if width == 0 || height == 0 {
-        return Err(
-            "Relative scroll coordinates require non-empty target-window bounds.".to_string(),
-        );
-    }
-    if relative_x < 0 || relative_y < 0 || relative_x as u32 >= width || relative_y as u32 >= height
-    {
-        return Err("Relative scroll coordinates must be inside target-window bounds.".to_string());
-    }
-    params.x = Some(origin_x.saturating_add(relative_x));
-    params.y = Some(origin_y.saturating_add(relative_y));
+    let (x, y) = window_relative_point(point, capture_rect, "scroll")?;
+    params.x = Some(x);
+    params.y = Some(y);
     Ok(())
 }
 
@@ -11568,6 +14605,9 @@ where
         });
     }
 
+    // wtype binds the last wl_seat it sees, which is the agent seat while
+    // one exists; drop it so focused text goes to the user's seat.
+    crate::agent_seat::release_before_seat_unaware_input().await;
     let mut command = TokioCommand::new(program);
     // wtype's stdin mode uploads a new keymap every 100 characters. On
     // Hyprland/Electron those changes can turn literal text into modifier
@@ -11753,7 +14793,9 @@ enum ChordRoute {
 
 /// wtype replaces the portal only when the session has no RemoteDesktop
 /// portal at all, and the portal is neither forced nor already holding the
-/// user's consent. Wherever the portal exists it stays preferred.
+/// user's consent. Wherever the portal exists it stays preferred; a portal
+/// that then fails to serve the request may still replay the chord through
+/// wtype, see `wtype_replays_failed_portal_chord`.
 fn chord_route_from(
     prefer_portal: bool,
     portal_pinned: bool,
@@ -11767,6 +14809,20 @@ fn chord_route_from(
     } else {
         ChordRoute::Portal
     }
+}
+
+/// Whether a chord whose portal session could not start goes through wtype
+/// instead. Only a `CreateSession` failure qualifies: no consent dialog has
+/// run, and code 2 there means that no backend serves the request. A
+/// cancellation is the user's answer, a failure at a later step may follow a
+/// dialog, and a portal that is forced keeps its own error, as one does when
+/// wtype cannot replace it.
+fn wtype_replays_failed_portal_chord(
+    refusal: Option<PortalRefusal>,
+    portal_pinned: bool,
+    wtype: bool,
+) -> bool {
+    refusal.is_some_and(|refusal| refusal.failed_before_dialog()) && !portal_pinned && wtype
 }
 
 /// wtype arguments for a chord: hold each modifier with `-M`, tap the key by
@@ -11834,6 +14890,7 @@ fn wtype_modifier_keysym(key: &str) -> Option<&'static str> {
 const WTYPE_KEY_SETTLE_MS: u64 = 50;
 
 async fn run_wtype_key(args: &[String]) -> std::result::Result<(), String> {
+    crate::agent_seat::release_before_seat_unaware_input().await;
     let mut command = TokioCommand::new("wtype");
     command
         .args(["-s", &WTYPE_KEY_SETTLE_MS.to_string()])
@@ -11890,7 +14947,7 @@ fn which_in_path(binary: &str) -> bool {
 
 /// True when a directory of `path` (a `PATH` value) holds an executable
 /// `binary`.
-fn executable_in(path: &std::ffi::OsStr, binary: &str) -> bool {
+pub(crate) fn executable_in(path: &std::ffi::OsStr, binary: &str) -> bool {
     env::split_paths(path).any(|dir| executable_file(&dir.join(binary)))
 }
 
@@ -11970,6 +15027,7 @@ fn xdotool_keysym_name(key: &str) -> Option<String> {
     let normalized = normalize_key(key);
     let named = match normalized.as_str() {
         "enter" | "return" => "Return",
+        "kpenter" | "kp_enter" => "KP_Enter",
         "escape" | "esc" => "Escape",
         "tab" => "Tab",
         "backspace" => "BackSpace",
@@ -12116,6 +15174,7 @@ fn modifier_keysym(key: &str) -> Option<i32> {
 fn named_keysym(key: &str) -> Option<i32> {
     let keysym = match normalize_key(key).as_str() {
         "enter" | "return" => xkey::Return,
+        "kpenter" | "kp_enter" => xkey::KP_Enter,
         "escape" | "esc" => xkey::Escape,
         "tab" => xkey::Tab,
         "backspace" => xkey::BackSpace,
@@ -12182,6 +15241,7 @@ fn modifier_keycode(key: &str) -> Option<u16> {
 fn keycode(key: &str) -> Option<u16> {
     match normalize_key(key).as_str() {
         "enter" | "return" => Some(28),
+        "kpenter" | "kp_enter" => Some(96),
         "escape" | "esc" => Some(1),
         "tab" => Some(15),
         "backspace" => Some(14),
@@ -12442,6 +15502,7 @@ printf '%s %s\n' "${0##*/}" "$*" >> "$CUL_POINTER_TEST_LOG"
             for key in [
                 "DESKTOP_SESSION",
                 "HYPRLAND_INSTANCE_SIGNATURE",
+                "UMBRIEL_SOCKET",
                 "XAUTHORITY",
                 "XDG_SESSION_DESKTOP",
                 "XDG_CURRENT_DESKTOP",
@@ -13696,6 +16757,7 @@ case "$*" in *"-- 5001 1301"*) echo "xdotool: test failure" >&2; exit 1 ;; esac
             snapshot_id: None,
             accessibility_tree: TreeNodes::default(),
             accessibility_tree_spill: None,
+            accessibility_tree_partial: false,
             accessibility_tree_raw_count: 0,
             tree_scoped: true,
             accessibility_tree_truncated: false,
@@ -14089,6 +17151,7 @@ esac
         for key in [
             "DESKTOP_SESSION",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "UMBRIEL_SOCKET",
             "XAUTHORITY",
             "XDG_SESSION_DESKTOP",
             "XDG_CURRENT_DESKTOP",
@@ -14385,6 +17448,52 @@ esac
     }
 
     #[test]
+    fn wtype_replays_only_a_failed_unpinned_portal_chord() {
+        use crate::remote_desktop::PortalStep;
+        let create_session = Some(PortalRefusal::Failed {
+            step: PortalStep::CreateSession,
+        });
+        // (refusal, portal_pinned, wtype)
+        assert!(wtype_replays_failed_portal_chord(
+            create_session,
+            false,
+            true
+        ));
+        // The user's cancellation is final.
+        assert!(!wtype_replays_failed_portal_chord(
+            Some(PortalRefusal::Cancelled),
+            false,
+            true
+        ));
+        // A later step may have shown a consent dialog; its code 2 stays final.
+        for step in [
+            PortalStep::SelectDevices,
+            PortalStep::SelectSources,
+            PortalStep::Start,
+        ] {
+            assert!(!wtype_replays_failed_portal_chord(
+                Some(PortalRefusal::Failed { step }),
+                false,
+                true
+            ));
+        }
+        // An error without a portal response code, such as a timeout.
+        assert!(!wtype_replays_failed_portal_chord(None, false, true));
+        // A forced portal keeps its own error.
+        assert!(!wtype_replays_failed_portal_chord(
+            create_session,
+            true,
+            true
+        ));
+        // Without wtype nothing can replay the chord.
+        assert!(!wtype_replays_failed_portal_chord(
+            create_session,
+            false,
+            false
+        ));
+    }
+
+    #[test]
     fn wtype_chords_hold_modifiers_around_one_keysym() {
         let args = |key| wtype_key_args(key).map(|args| args.join(" "));
         assert_eq!(args("Return").as_deref(), Some("-k Return"));
@@ -14580,6 +17689,131 @@ esac
             assert!(error.contains("inside target-window bounds"));
             assert_eq!((params.x, params.y), (Some(x), Some(y)));
         }
+    }
+
+    #[test]
+    fn background_click_takes_window_relative_coordinates() {
+        // The shape a client sends for a point in a window screenshot (#480).
+        let params = ClickParams {
+            x: Some(90),
+            y: Some(137),
+            relative: Some(true),
+            window_id: Some(7),
+            delivery: Some(KeyboardDelivery::Background),
+            ..Default::default()
+        };
+        assert_eq!(background_click_unsupported(&params), None);
+        let point = background_point(
+            "click",
+            (params.x, params.y),
+            params.relative == Some(true),
+            background_click_unsupported(&params),
+            params.window_target().is_some(),
+        )
+        .unwrap();
+        assert_eq!(point, BackgroundPoint::WindowRelative(90, 137));
+        assert_eq!(
+            background_point("scroll", (Some(4), Some(5)), false, None, false).unwrap(),
+            BackgroundPoint::Capture(4, 5)
+        );
+    }
+
+    #[test]
+    fn background_relative_point_needs_a_window_target() {
+        let error = background_point("click", (Some(1), Some(2)), true, None, false).unwrap_err();
+        match error {
+            BackgroundRefusal::Failed(message) => {
+                assert!(message.starts_with("Nothing was sent"), "{message}");
+                assert!(message.contains("window target"), "{message}");
+            }
+            BackgroundRefusal::NoRoute(reason) => {
+                panic!("expected a failure, got no route: {reason}")
+            }
+        }
+    }
+
+    #[test]
+    fn background_click_still_has_no_route_for_elements_or_atspi_points() {
+        let element = ClickParams {
+            element_index: Some(3),
+            relative: Some(true),
+            ..Default::default()
+        };
+        let atspi = ClickParams {
+            x: Some(1),
+            y: Some(2),
+            coordinate_space: ClickCoordinateSpace::Atspi,
+            ..Default::default()
+        };
+        assert_eq!(background_click_unsupported(&element), Some("an element"));
+        assert_eq!(
+            background_click_unsupported(&atspi),
+            Some("coordinate_space=\"atspi\"")
+        );
+        for unsupported in ["an element", "coordinate_space=\"atspi\""] {
+            match background_point("click", (Some(1), Some(2)), false, Some(unsupported), true) {
+                Err(BackgroundRefusal::NoRoute(reason)) => assert!(reason.contains(unsupported)),
+                other => panic!("expected no route, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            background_point("scroll", (None, Some(2)), true, None, true),
+            Err(BackgroundRefusal::NoRoute(_))
+        ));
+    }
+
+    #[test]
+    fn background_relative_point_maps_like_a_focused_relative_click() {
+        let crop = (760, 406, 400, 300);
+        let mut focused = ClickParams {
+            x: Some(90),
+            y: Some(137),
+            relative: Some(true),
+            ..Default::default()
+        };
+        apply_window_relative_click_coordinates(&mut focused, crop).unwrap();
+        let click = PenRequest::Click {
+            at: (90, 137),
+            button: crate::agent_seat::PointerButton::Left,
+            count: 1,
+        }
+        .relative_to_capture(crop)
+        .unwrap();
+        let PenRequest::Click { at, .. } = click else {
+            panic!("a click stays a click");
+        };
+        assert_eq!((Some(at.0), Some(at.1)), (focused.x, focused.y));
+        let scroll = PenRequest::Scroll {
+            at: (0, 299),
+            dx: 0,
+            dy: 5,
+        }
+        .relative_to_capture(crop)
+        .unwrap();
+        assert!(matches!(
+            scroll,
+            PenRequest::Scroll {
+                at: (760, 705),
+                dx: 0,
+                dy: 5
+            }
+        ));
+    }
+
+    #[test]
+    fn background_relative_point_stays_inside_the_window_crop() {
+        for at in [(-1, 0), (0, -1), (400, 0), (0, 300)] {
+            let error = PenRequest::Scroll { at, dx: 0, dy: 1 }
+                .relative_to_capture((760, 406, 400, 300))
+                .unwrap_err();
+            assert!(error.contains("inside target-window bounds"), "{error}");
+        }
+        assert!(PenRequest::Drag {
+            start: (1, 1),
+            end: (2, 2)
+        }
+        .relative_to_capture((0, 0, 10, 10))
+        .is_err());
     }
 
     #[test]
@@ -16490,6 +19724,104 @@ esac
         assert!(!point_on_capture_monitor(&rects, 1920, 1079));
     }
 
+    #[test]
+    fn monitor_crop_rect_numbers_monitors_by_position() {
+        // Three 1920x1080 monitors listed out of order (issue #473).
+        let span = [
+            (3840, 0, 5760, 1080),
+            (0, 0, 1920, 1080),
+            (1920, 0, 3840, 1080),
+        ];
+        assert_eq!(
+            monitor_crop_rect(&span, 0, (5760, 1080)),
+            Ok((0, 0, 1920, 1080))
+        );
+        assert_eq!(
+            monitor_crop_rect(&span, 1, (5760, 1080)),
+            Ok((1920, 0, 1920, 1080))
+        );
+        assert_eq!(
+            monitor_crop_rect(&span, 2, (5760, 1080)),
+            Ok((3840, 0, 1920, 1080))
+        );
+        let error = monitor_crop_rect(&span, 3, (5760, 1080)).unwrap_err();
+        assert!(error.contains("has 3 (0 to 2)"), "{error}");
+
+        // A row that is not top-aligned is still numbered left to right: a
+        // middle monitor 1 px lower, and a 1080p panel bottom-aligned left of
+        // a 1440p display.
+        let offset = [
+            (0, 0, 1920, 1080),
+            (1920, 1, 3840, 1081),
+            (3840, 0, 5760, 1080),
+        ];
+        assert_eq!(
+            monitor_crop_rect(&offset, 1, (5760, 1081)),
+            Ok((1920, 1, 1920, 1080))
+        );
+        let mixed = [(0, 360, 1920, 1440), (1920, 0, 4480, 1440)];
+        assert_eq!(
+            monitor_crop_rect(&mixed, 0, (4480, 1440)),
+            Ok((0, 360, 1920, 1080))
+        );
+
+        // A 2x2 grid of 2560x1440 monitors at 105%: outward rounding gives
+        // the top row a bottom edge 1 px below the bottom row's top, and the
+        // rows must stay apart.
+        let grid = monitor_rects_in_capture(
+            &[
+                (0, 0, 2438, 1371),
+                (2438, 0, 2438, 1371),
+                (0, 1371, 2438, 1371),
+                (2438, 1371, 2438, 1371),
+            ],
+            (5120, 2880),
+        )
+        .unwrap();
+        assert!(
+            grid.iter().any(|&(_, top, _, _)| top == 1439)
+                && grid.iter().any(|&(_, _, _, bottom)| bottom == 1440),
+            "{grid:?}"
+        );
+        assert_eq!(
+            monitor_crop_rect(&grid, 1, (5120, 2880)),
+            Ok((2560, 0, 2560, 1440))
+        );
+        assert_eq!(
+            monitor_crop_rect(&grid, 2, (5120, 2880)).map(|rect| (rect.0, rect.1)),
+            Ok((0, 1439))
+        );
+
+        // Stacked monitors go top to bottom; an edge rounded past the
+        // capture is clipped to it.
+        let stacked = [(0, 1080, 1920, 2161), (0, 0, 1920, 1080)];
+        assert_eq!(
+            monitor_crop_rect(&stacked, 1, (1920, 2160)),
+            Ok((0, 1080, 1920, 1080))
+        );
+        // A monitor wholly outside the capture is refused.
+        assert!(monitor_crop_rect(
+            &[(0, 0, 1920, 1080), (4000, 0, 5000, 1080)],
+            1,
+            (1920, 1080)
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn monitor_screenshot_refuses_a_window_target_before_capture() {
+        let backend = ComputerUseLinux::default();
+        let error = backend
+            .capture_screenshot(ScreenshotParams {
+                monitor: Some(0),
+                title: Some("Firefox".to_string()),
+                ..ScreenshotParams::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not both"), "{error:#}");
+    }
+
     #[tokio::test]
     async fn stale_pointer_recreation_failure_is_fail_closed() {
         let backend = ComputerUseLinux::default();
@@ -16516,6 +19848,181 @@ esac
             .await;
         assert_eq!(ready, Ok(false));
         assert!(backend.abs_pointer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_monitor_index_is_refused_on_a_capture_of_one_output_of_several() {
+        use crate::abs_pointer::{CaptureFit, CapturePlacement};
+        assert_eq!(
+            partial_capture_monitor_refusal(&CaptureFit::WholeLayout),
+            None
+        );
+        let placed = CaptureFit::Placed(CapturePlacement {
+            layout_width: 2880,
+            layout_height: 3600,
+            offset_x: 0,
+            offset_y: 0,
+        });
+        assert!(partial_capture_monitor_refusal(&placed)
+            .unwrap()
+            .contains("one output of several"));
+        let unsupported = CaptureFit::Unsupported("2880x1800 matches no output".to_string());
+        assert!(partial_capture_monitor_refusal(&unsupported)
+            .unwrap()
+            .contains("matches no output"));
+    }
+
+    #[tokio::test]
+    async fn first_pointer_is_sized_from_the_cached_capture_without_a_new_one() {
+        let backend = ComputerUseLinux::default();
+        backend.cache_desktop_size(2880, 3601);
+        let created = Arc::new(Mutex::new(None));
+        let seen = created.clone();
+
+        let ready = backend
+            .ensure_abs_pointer_with(
+                true,
+                || async { panic!("a cached capture size must not be replaced by a new capture") },
+                move |width, height| {
+                    *seen.lock().unwrap() = Some((width, height));
+                    anyhow::bail!("uinput unavailable")
+                },
+            )
+            .await;
+
+        assert_eq!(ready, Ok(false));
+        assert_eq!(*created.lock().unwrap(), Some((2880, 3601)));
+        assert_eq!(*backend.desktop_size.lock().unwrap(), Some((2880, 3601)));
+    }
+
+    #[tokio::test]
+    async fn first_pointer_without_a_cached_capture_takes_one() {
+        let backend = ComputerUseLinux::default();
+        let created = Arc::new(Mutex::new(None));
+        let seen = created.clone();
+
+        let ready = backend
+            .ensure_abs_pointer_with(
+                true,
+                || async { Some((2880, 1800)) },
+                move |width, height| {
+                    *seen.lock().unwrap() = Some((width, height));
+                    anyhow::bail!("uinput unavailable")
+                },
+            )
+            .await;
+
+        assert_eq!(ready, Ok(false));
+        assert_eq!(*created.lock().unwrap(), Some((2880, 1800)));
+        assert_eq!(*backend.desktop_size.lock().unwrap(), Some((2880, 1800)));
+
+        // Outside Umbriel a first device still takes its own capture.
+        let backend = ComputerUseLinux::default();
+        backend.cache_desktop_size(1920, 1080);
+        let created = Arc::new(Mutex::new(None));
+        let seen = created.clone();
+        let _ = backend
+            .ensure_abs_pointer_with(
+                false,
+                || async { Some((3840, 1080)) },
+                move |width, height| {
+                    *seen.lock().unwrap() = Some((width, height));
+                    anyhow::bail!("uinput unavailable")
+                },
+            )
+            .await;
+        assert_eq!(*created.lock().unwrap(), Some((3840, 1080)));
+
+        // A failed capture creates no device and leaves the other routes.
+        let backend = ComputerUseLinux::default();
+        let ready = backend
+            .ensure_abs_pointer_with(
+                true,
+                || async { None },
+                |_, _| panic!("no device without a capture size"),
+            )
+            .await;
+        assert_eq!(ready, Ok(false));
+    }
+
+    fn umbriel_window_with_bounds(x: i32, y: i32) -> crate::windowing::WindowInfo {
+        let mut window = window_info(7, Some("Files"), None, None, None);
+        window.backend = crate::windowing::backends::umbriel::UMBRIEL_BACKEND.to_string();
+        window.bounds = Some(WindowBounds {
+            x: Some(x),
+            y: Some(y),
+            width: 800,
+            height: 600,
+        });
+        window
+    }
+
+    #[tokio::test]
+    async fn first_umbriel_window_relative_action_maps_against_the_capture_it_primes() {
+        let backend = ComputerUseLinux::default();
+        let captures = Arc::new(Mutex::new(0));
+        let count = captures.clone();
+
+        // Nothing is cached, so the mapping takes the capture itself, and
+        // the window is listed again for that capture's size.
+        let window = window_for_primed_capture(
+            backend.capture_space_rect_with(|| async move {
+                *count.lock().unwrap() += 1;
+                Some((2880, 3601))
+            }),
+            |width, height| async move {
+                assert_eq!((width, height), (2880, 3601));
+                Ok(umbriel_window_with_bounds(100, 1900))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*captures.lock().unwrap(), 1);
+        assert_eq!(window.bounds.unwrap().y, Some(1900));
+        assert_eq!(*backend.desktop_size.lock().unwrap(), Some((2880, 3601)));
+
+        // The pointer that follows is sized from that same capture.
+        let created = Arc::new(Mutex::new(None));
+        let seen = created.clone();
+        let _ = backend
+            .ensure_abs_pointer_with(
+                true,
+                || async { panic!("the pointer must use the capture the point was mapped in") },
+                move |width, height| {
+                    *seen.lock().unwrap() = Some((width, height));
+                    anyhow::bail!("uinput unavailable")
+                },
+            )
+            .await;
+        assert_eq!(*created.lock().unwrap(), Some((2880, 3601)));
+    }
+
+    #[tokio::test]
+    async fn first_umbriel_window_relative_action_is_refused_when_the_capture_fails() {
+        let backend = ComputerUseLinux::default();
+        let error = window_for_primed_capture(
+            backend.capture_space_rect_with(|| async { None }),
+            |_, _| async { panic!("bounds must not be read without a capture") },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("Could not determine screenshot dimensions"),
+            "{error}"
+        );
+        assert!(backend.desktop_size.lock().unwrap().is_none());
+
+        // Bounds that cannot be read for the capture refuse the call too.
+        let error = window_for_primed_capture(
+            backend.capture_space_rect_with(|| async { Some((2880, 1800)) }),
+            |_, _| async { anyhow::bail!("Umbriel no longer lists window_id 7") },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("Could not read target-window bounds for this capture"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -18527,6 +22034,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             "DESKTOP_SESSION",
             "HYPRLAND_INSTANCE_SIGNATURE",
             "NIRI_SOCKET",
+            "UMBRIEL_SOCKET",
             "XAUTHORITY",
             "YDOTOOL_SOCKET",
             "XDG_SESSION_DESKTOP",
@@ -19017,6 +22525,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
                 None,
                 TreeShape {
                     detail: NodeDetail::Compact,
+                    search_tree: None,
                     window_scope: Some("Window 3".to_string()),
                 },
             );
@@ -20778,6 +24287,7 @@ mod node_target_scope_tests {
             Some(&window),
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("Window 20".to_string()),
             },
         );
@@ -20834,6 +24344,7 @@ mod node_target_scope_tests {
             Some(&pidless_window(20)),
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("Window 20".to_string()),
             },
         );
@@ -21006,6 +24517,7 @@ mod node_target_scope_tests {
                 Some(&window),
                 TreeShape {
                     detail: NodeDetail::Compact,
+                    search_tree: None,
                     window_scope: Some("Window 10".to_string()),
                 },
             );
@@ -21245,6 +24757,7 @@ mod node_target_scope_tests {
             Some(&window_20),
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("Window 20".to_string()),
             },
         );
@@ -21294,6 +24807,7 @@ mod node_target_scope_tests {
             None,
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("Window 20".to_string()),
             },
         );
@@ -21326,6 +24840,7 @@ mod node_target_scope_tests {
             Some(&window_10_other_backend),
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("Window 10".to_string()),
             },
         );
@@ -21359,6 +24874,7 @@ mod node_target_scope_tests {
             Some(&windows[1]),
             TreeShape {
                 detail: NodeDetail::Compact,
+                search_tree: None,
                 window_scope: Some("PlanetScale".to_string()),
             },
         );
@@ -21446,6 +24962,7 @@ mod node_target_scope_tests {
                 None,
                 Some((20, "i3".to_string())),
                 Some("Window 20".to_string()),
+                NodeDetail::Compact,
             )
             .await;
 
@@ -21617,6 +25134,7 @@ mod post_action_capture_tests {
     fn action_tool_output_omits_observation_fields_when_not_requested() {
         let output = ActionToolOutput {
             action: action_result("click", Ok(Vec::new()), None),
+            background: None,
             observation: PostActionObservation::default(),
         };
         let value = serde_json::to_value(output).unwrap();
@@ -21797,6 +25315,7 @@ echo "0x00000007 0 0 0 0 $size fixture.Fixture host Fixture"
         for key in [
             "DESKTOP_SESSION",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "UMBRIEL_SOCKET",
             "XAUTHORITY",
             "XDG_SESSION_DESKTOP",
             "XDG_CURRENT_DESKTOP",
@@ -22670,6 +26189,7 @@ exit 1
         for key in [
             "DESKTOP_SESSION",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "UMBRIEL_SOCKET",
             "XAUTHORITY",
             "XDG_SESSION_DESKTOP",
             "XDG_CURRENT_DESKTOP",
@@ -23154,6 +26674,113 @@ mod tree_spill_server_tests {
         let page = tree_page(&[huge, node(1)], NodeDetail::Full, 0);
         assert_eq!(page.nodes.len(), 1);
         assert_eq!(page.next_offset, Some(1));
+    }
+
+    #[test]
+    fn max_tree_bytes_zero_returns_no_nodes_but_names_the_cached_tree() {
+        let (backend, root) = backend("cap-zero");
+        let tree: Vec<_> = (0..5).map(node).collect();
+        let mut inline = TreeNodes::new(tree.clone(), NodeDetail::Minimal);
+        let TreeFit {
+            spill,
+            note,
+            partial,
+        } = fit_tree_capped(
+            &backend.tree_spiller,
+            &mut inline,
+            tree_budget(2_000),
+            Some(0),
+        );
+        assert!(inline.is_empty());
+        assert!(partial);
+        let spill = spill.expect("the capped tree is written to a file");
+        assert_eq!(spill.node_count, 5);
+        let note = note.unwrap();
+        assert!(
+            note.starts_with("max_tree_bytes=0 kept 0 of 5 nodes inline."),
+            "{note}"
+        );
+        assert!(note.contains("get_tree_page"), "{note}");
+        assert!(note.contains(&spill.path), "{note}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn max_tree_bytes_keeps_the_prefix_that_fits() {
+        let (backend, root) = backend("cap-prefix");
+        let tree: Vec<_> = (0..5).map(node).collect();
+        // Brackets, the first two nodes and the comma between them.
+        let two = 2
+            + crate::tree_encoding::node_json_len(&tree[0], NodeDetail::Compact)
+            + 1
+            + crate::tree_encoding::node_json_len(&tree[1], NodeDetail::Compact);
+        let mut inline = TreeNodes::new(tree, NodeDetail::Compact);
+        let TreeFit {
+            spill,
+            note,
+            partial,
+        } = fit_tree_capped(
+            &backend.tree_spiller,
+            &mut inline,
+            tree_budget(2_000),
+            Some(two),
+        );
+        assert_eq!(inline.len(), 2);
+        assert!(partial);
+        assert!(spill.is_some());
+        assert!(note.unwrap().contains("kept 2 of 5 nodes inline"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_spill_write_marks_the_inline_prefix_partial() {
+        // No private directory: the spill write fails, so no spill field
+        // names the cut. The partial flag must still say the tree is a prefix.
+        let spiller = crate::tree_spill::TreeSpiller::new(None);
+        let big: Vec<_> = (0..300).map(node).collect();
+        let mut inline = TreeNodes::new(big, NodeDetail::Compact);
+        let fit = fit_tree_capped(&spiller, &mut inline, tree_budget(2_000), None);
+        assert!(fit.spill.is_none());
+        assert!(fit.partial);
+        assert!(!inline.is_empty() && inline.len() < 300, "{}", inline.len());
+        let note = fit.note.expect("a note explains the cut");
+        assert!(note.contains("writing it to a file failed"), "{note}");
+        assert!(note.contains("accessibility_tree_partial"), "{note}");
+
+        // A tree that fits is whole.
+        let mut inline = TreeNodes::new((0..3).map(node).collect(), NodeDetail::Compact);
+        let fit = fit_tree_capped(&spiller, &mut inline, tree_budget(2_000), None);
+        assert!(!fit.partial && fit.spill.is_none() && fit.note.is_none());
+    }
+
+    #[test]
+    fn max_tree_bytes_omitted_or_above_the_budget_is_fit_tree() {
+        let small: Vec<_> = (0..3).map(node).collect();
+        for cap in [None, Some(usize::MAX)] {
+            let (backend, root) = backend("cap-none");
+            let mut inline = TreeNodes::new(small.clone(), NodeDetail::Compact);
+            let TreeFit {
+                spill,
+                note,
+                partial,
+            } = fit_tree_capped(&backend.tree_spiller, &mut inline, tree_budget(2_000), cap);
+            assert!(spill.is_none() && note.is_none());
+            assert!(!partial);
+            assert_eq!(inline.len(), 3);
+
+            // A tree over the inline budget spills with fit_tree's own note.
+            let big: Vec<_> = (0..300).map(node).collect();
+            let mut inline = TreeNodes::new(big, NodeDetail::Compact);
+            let TreeFit {
+                spill,
+                note,
+                partial,
+            } = fit_tree_capped(&backend.tree_spiller, &mut inline, tree_budget(2_000), cap);
+            assert!(spill.is_some());
+            assert!(partial);
+            assert!(note.unwrap().contains("too large to return inline"));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
 
@@ -23728,6 +27355,7 @@ mod snapshot_handle_tests {
                     .get_tree_page(Parameters(GetTreePageParams {
                         offset: None,
                         snapshot_id,
+                        ..Default::default()
                     }))
                     .await
                     .0
@@ -23836,6 +27464,7 @@ mod snapshot_handle_tests {
                 .get_tree_page(Parameters(GetTreePageParams {
                     offset: None,
                     snapshot_id: missing,
+                    ..Default::default()
                 }))
                 .await
                 .0;
@@ -23851,6 +27480,7 @@ mod snapshot_handle_tests {
             .get_tree_page(Parameters(GetTreePageParams {
                 offset: None,
                 snapshot_id: Some(id.clone()),
+                ..Default::default()
             }))
             .await
             .0;
@@ -23968,7 +27598,7 @@ mod type_text_atspi_fallback_tests {
     };
 
     fn result(insert: Result<FocusedTextInsert>) -> std::result::Result<String, String> {
-        type_text_atspi_result(REFUSAL, MISSING, "/home/x", insert)
+        type_text_atspi_result(REFUSAL, Some(MISSING), "/home/x", insert)
     }
 
     #[test]
@@ -23985,6 +27615,25 @@ mod type_text_atspi_fallback_tests {
         assert!(message.contains("reads back the text"), "{message}");
         assert!(message.contains("replaced the selection"), "{message}");
         assert!(!message.contains("caret"), "{message}");
+    }
+
+    #[test]
+    fn optional_layout_reason_names_the_paste_fallback() {
+        let message = type_text_atspi_result(
+            REFUSAL,
+            None,
+            "/home/x",
+            Ok(FocusedTextInsert::Verified {
+                role: "text".to_string(),
+                replaced_selection: false,
+                caret_after_text: true,
+            }),
+        )
+        .unwrap();
+        assert!(
+            message.contains("for the GNOME paste fallback"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -24044,7 +27693,7 @@ mod type_text_atspi_fallback_tests {
         };
         let error = type_text_atspi_result(
             REFUSAL,
-            unreachable,
+            Some(unreachable),
             "/home/x",
             Ok(FocusedTextInsert::ReadbackFailed),
         )
@@ -24098,7 +27747,7 @@ mod type_text_atspi_fallback_tests {
             "/home/x",
         )
         .await;
-        let message = type_text_atspi_result(&refusal, missing, "/home/x", insert).unwrap();
+        let message = type_text_atspi_result(&refusal, Some(missing), "/home/x", insert).unwrap();
         assert!(message.starts_with(TYPE_TEXT_ATSPI_ROUTE), "{message}");
         assert!(message.contains("group 2 lacks U+0068"), "{message}");
         assert_eq!(running.take_state(0).contents, "/home/x");
@@ -24122,5 +27771,478 @@ mod type_text_atspi_fallback_tests {
             assert!(error.contains(code), "{error}");
             assert!(error.contains("press_key"), "{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_page_search_tests {
+    use super::*;
+    use crate::atspi_tree::{AccessibilityAction, AccessibilityText};
+
+    fn node(
+        index: u32,
+        parent: Option<u32>,
+        depth: u32,
+        role: &str,
+        name: &str,
+    ) -> AccessibilityNode {
+        AccessibilityNode {
+            index,
+            parent_index: parent,
+            depth,
+            object_ref: format!(":1.{index}/node"),
+            role: role.to_string(),
+            name: (!name.is_empty()).then(|| name.to_string()),
+            description: None,
+            child_count: 0,
+            bounds: None,
+            states: vec!["enabled".into(), "visible".into(), "showing".into()],
+            actions: Vec::new(),
+            value: None,
+            text: None,
+            supports_editable_text: false,
+        }
+    }
+
+    fn link(index: u32, parent: u32, depth: u32, name: &str) -> AccessibilityNode {
+        AccessibilityNode {
+            actions: vec![AccessibilityAction {
+                index: 0,
+                name: "click".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            }],
+            ..node(index, Some(parent), depth, "link", name)
+        }
+    }
+
+    fn static_text(index: u32, parent: u32, depth: u32, content: &str) -> AccessibilityNode {
+        AccessibilityNode {
+            text: Some(AccessibilityText {
+                character_count: content.chars().count() as i32,
+                caret_offset: None,
+                content: Some(content.to_string()),
+                truncated: false,
+                selections: Vec::new(),
+            }),
+            ..node(index, Some(parent), depth, "static", "")
+        }
+    }
+
+    /// A results page: a plain section holding one listing, and one more
+    /// listing outside it.
+    fn results_page() -> Vec<AccessibilityNode> {
+        vec![
+            node(0, None, 0, "application", "Google Chrome"),
+            node(1, Some(0), 1, "frame", "Results"),
+            node(2, Some(1), 2, "section", ""),
+            link(3, 2, 3, "Handmade biscuits"),
+            static_text(4, 2, 3, "£7.49"),
+            link(5, 1, 2, "Dog treats"),
+            static_text(6, 1, 2, "£3.30"),
+        ]
+    }
+
+    /// A backend whose cache holds `results_page` as get_app_state stores it
+    /// with interactive_only=`interactive_only`: the action view in `nodes`,
+    /// and the whole tree beside it when that view is filtered.
+    fn backend(interactive_only: bool) -> (ComputerUseLinux, String) {
+        let (nodes, search_tree) = if interactive_only {
+            let (view, whole) = interactive_view_and_search_tree(results_page());
+            (view, Some(whole))
+        } else {
+            (results_page(), None)
+        };
+        let backend = ComputerUseLinux::default();
+        let id = backend.store_snapshot(
+            &nodes,
+            None,
+            None,
+            None,
+            TreeShape {
+                detail: NodeDetail::Compact,
+                window_scope: None,
+                search_tree,
+            },
+        );
+        (backend, id)
+    }
+
+    /// The cache v0.7.60 kept for an interactive_only get_app_state: the
+    /// interactive view alone.
+    fn v0_7_60_interactive_backend() -> ComputerUseLinux {
+        let backend = ComputerUseLinux::default();
+        backend.cache_snapshot(&interactive_accessibility_tree(results_page()), None);
+        backend
+    }
+
+    fn click_target(
+        backend: &ComputerUseLinux,
+        element_index: Option<u32>,
+        selector: ElementSelector<'_>,
+    ) -> std::result::Result<AccessibilityNode, String> {
+        backend.resolve_cached_node(element_index, &selector, ElementResolvePurpose::Click)
+    }
+
+    /// Resolution results compared field by field that matter to an action.
+    fn outcome(
+        result: std::result::Result<AccessibilityNode, String>,
+    ) -> std::result::Result<(u32, String, Option<u32>), String> {
+        result.map(|node| (node.index, node.object_ref, node.parent_index))
+    }
+
+    #[test]
+    fn interactive_snapshot_resolves_element_index_exactly_as_v0_7_60() {
+        let (current, _) = backend(true);
+        let legacy = v0_7_60_interactive_backend();
+        for index in 0..=7 {
+            assert_eq!(
+                outcome(click_target(
+                    &current,
+                    Some(index),
+                    ElementSelector::default()
+                )),
+                outcome(click_target(
+                    &legacy,
+                    Some(index),
+                    ElementSelector::default()
+                )),
+                "element_index {index}"
+            );
+        }
+        // Non-interactive nodes (the section and the prices) stay refused.
+        for index in [2, 4, 6] {
+            assert!(click_target(&current, Some(index), ElementSelector::default()).is_err());
+        }
+        assert!(click_target(&current, Some(3), ElementSelector::default()).is_ok());
+    }
+
+    #[test]
+    fn interactive_snapshot_resolves_selectors_exactly_as_v0_7_60() {
+        let (current, _) = backend(true);
+        let legacy = v0_7_60_interactive_backend();
+        let selectors = [
+            ElementSelector {
+                role: Some("link"),
+                name: Some("dog"),
+                ..Default::default()
+            },
+            ElementSelector {
+                role: Some("link"),
+                ..Default::default()
+            },
+            ElementSelector {
+                text: Some("£7.49"),
+                ..Default::default()
+            },
+            ElementSelector {
+                role: Some("static"),
+                ..Default::default()
+            },
+            ElementSelector {
+                role: Some("section"),
+                ..Default::default()
+            },
+        ];
+        for selector in selectors {
+            assert_eq!(
+                outcome(click_target(&current, None, selector)),
+                outcome(click_target(&legacy, None, selector)),
+                "{selector:?}"
+            );
+        }
+        // Price text is not a target in the interactive snapshot ...
+        assert!(click_target(&current, None, selectors[2]).is_err());
+        // ... but is one in a whole-tree snapshot, as it always was.
+        let (whole, _) = backend(false);
+        assert_eq!(click_target(&whole, None, selectors[2]).unwrap().index, 4);
+    }
+
+    #[tokio::test]
+    async fn research_hit_on_a_link_is_clickable_in_the_interactive_snapshot() {
+        let (backend, id) = backend(true);
+        let links = page(
+            &backend,
+            GetTreePageParams {
+                snapshot_id: Some(id),
+                query: Some("biscuits".to_string()),
+                interactive_only: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&links), [3]);
+        assert!(click_target(&backend, Some(3), ElementSelector::default()).is_ok());
+    }
+
+    async fn page(backend: &ComputerUseLinux, params: GetTreePageParams) -> GetTreePageOutput {
+        backend.get_tree_page(Parameters(params)).await.0
+    }
+
+    fn indices(page: &GetTreePageOutput) -> Vec<u32> {
+        page.nodes.iter().map(|node| node.index).collect()
+    }
+
+    #[tokio::test]
+    async fn interactive_snapshot_pages_its_view_but_caches_the_whole_tree() {
+        let (backend, _) = backend(true);
+        let default = page(&backend, GetTreePageParams::default()).await;
+        assert_eq!(indices(&default), [0, 1, 3, 5]);
+
+        // The default page is v0.7.60's, nodes and message alike.
+        let legacy = page(&v0_7_60_interactive_backend(), GetTreePageParams::default()).await;
+        assert_eq!(
+            serde_json::to_value(&default.nodes).unwrap(),
+            serde_json::to_value(&legacy.nodes).unwrap()
+        );
+        assert_eq!(default.message, legacy.message);
+        assert_eq!(default.node_count, legacy.node_count);
+
+        let whole = page(
+            &backend,
+            GetTreePageParams {
+                interactive_only: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&whole), [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn unfiltered_page_is_unchanged() {
+        let (backend, id) = backend(false);
+        let whole = page(&backend, GetTreePageParams::default()).await;
+        assert_eq!(indices(&whole), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            whole.message,
+            "Nodes 0-6 of 7; this is the end of the tree."
+        );
+        assert_eq!(whole.snapshot_id, Some(id));
+    }
+
+    #[tokio::test]
+    async fn query_finds_page_text_an_interactive_view_left_out() {
+        let (backend, _) = backend(true);
+        let prices = page(
+            &backend,
+            GetTreePageParams {
+                query: Some("£".to_string()),
+                interactive_only: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&prices), [4, 6]);
+
+        // In the interactive view the prices are not there to match.
+        let none = page(
+            &backend,
+            GetTreePageParams {
+                query: Some("£".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(none.nodes.is_empty());
+        assert!(
+            none.message.starts_with("None of the 7 cached nodes match"),
+            "{}",
+            none.message
+        );
+    }
+
+    #[tokio::test]
+    async fn query_ignores_case_and_reads_names() {
+        let (backend, _) = backend(false);
+        let found = page(
+            &backend,
+            GetTreePageParams {
+                query: Some("HANDMADE".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&found), [3]);
+    }
+
+    #[tokio::test]
+    async fn within_is_bounded_by_a_container_the_interactive_view_drops() {
+        let (backend, _) = backend(true);
+        let listing = page(
+            &backend,
+            GetTreePageParams {
+                within: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&listing), [3]);
+
+        let whole_listing = page(
+            &backend,
+            GetTreePageParams {
+                within: Some(2),
+                interactive_only: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&whole_listing), [2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn role_filter_and_minimal_detail() {
+        let (backend, _) = backend(false);
+        let links = page(
+            &backend,
+            GetTreePageParams {
+                role: Some("LINK".to_string()),
+                tree_detail: Some(NodeDetail::Minimal),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(&links.nodes).unwrap(),
+            serde_json::json!([
+                {"index": 3, "role": "link", "name": "Handmade biscuits"},
+                {"index": 5, "role": "link", "name": "Dog treats"},
+            ])
+        );
+    }
+
+    /// A status bar whose message sits in a plain section, as in Chromium:
+    /// the interactive view keeps the message because it is in a live region.
+    fn status_page() -> Vec<AccessibilityNode> {
+        vec![
+            node(0, None, 0, "application", "Google Chrome"),
+            node(1, Some(0), 1, "frame", "Editor"),
+            AccessibilityNode {
+                child_count: 1,
+                ..node(2, Some(1), 2, "status bar", "")
+            },
+            AccessibilityNode {
+                child_count: 1,
+                ..node(3, Some(2), 3, "section", "")
+            },
+            static_text(4, 3, 4, "Saved"),
+            link(5, 1, 2, "Next"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn within_keeps_the_snapshots_interactive_view_and_its_parents() {
+        let (view, whole) = interactive_view_and_search_tree(status_page());
+        let saved = view
+            .iter()
+            .find(|node| node.index == 4)
+            .expect("live-region text is in the view");
+        assert_eq!(saved.parent_index, Some(2));
+        let backend = ComputerUseLinux::default();
+        backend.store_snapshot(
+            &view,
+            None,
+            None,
+            None,
+            TreeShape {
+                detail: NodeDetail::Compact,
+                window_scope: None,
+                search_tree: Some(whole),
+            },
+        );
+        // The section is not in the interactive view, but it bounds the search,
+        // and the message keeps its place in that view.
+        let inside = page(
+            &backend,
+            GetTreePageParams {
+                within: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&inside), [4]);
+        assert_eq!(inside.nodes[0].parent_index, Some(2));
+    }
+
+    #[tokio::test]
+    async fn paging_the_whole_tree_of_an_interactive_snapshot_says_so() {
+        let (backend, _) = backend(true);
+        let whole = page(
+            &backend,
+            GetTreePageParams {
+                interactive_only: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(indices(&whole), [0, 1, 2, 3, 4, 5, 6]);
+        assert!(
+            whole
+                .message
+                .ends_with("7 of the 7 cached nodes match: the whole tree."),
+            "{}",
+            whole.message
+        );
+        assert!(
+            !whole.message.contains("interactive view"),
+            "{}",
+            whole.message
+        );
+    }
+
+    #[test]
+    fn element_observation_keeps_the_callers_tree_options() {
+        let capture = PostActionCaptureParams {
+            include_tree: Some(true),
+            tree_detail: Some(NodeDetail::Minimal),
+            max_tree_bytes: Some(0),
+            screenshot_after: Some(ScreenshotAfter::Enabled(true)),
+            ..Default::default()
+        };
+        let tree = element_tree_capture(&capture);
+        assert_eq!(tree.include_tree, Some(true));
+        assert_eq!(tree.tree_detail, Some(NodeDetail::Minimal));
+        assert_eq!(tree.max_tree_bytes, Some(0));
+        // The element's own screenshot was taken already.
+        assert!(tree.screenshot_scope().is_none());
+    }
+
+    #[test]
+    fn max_tree_bytes_reports_a_failed_spill_write() {
+        let spiller = crate::tree_spill::TreeSpiller::new(None);
+        let mut inline = TreeNodes::new(results_page(), NodeDetail::Minimal);
+        let TreeFit {
+            spill,
+            note,
+            partial,
+        } = fit_tree_capped(&spiller, &mut inline, tree_budget(2_000), Some(0));
+        assert!(spill.is_none());
+        assert!(partial);
+        assert!(inline.is_empty());
+        let note = note.expect("a note explains the capped tree");
+        assert!(
+            note.starts_with("max_tree_bytes=0 kept 0 of 7 nodes inline."),
+            "{note}"
+        );
+        assert!(note.contains("writing it to a file failed"), "{note}");
+        assert!(note.contains("get_tree_page"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn filters_respect_a_replaced_snapshot_id() {
+        let (backend, id) = backend(false);
+        backend.cache_snapshot(&results_page(), None);
+        let stale = page(
+            &backend,
+            GetTreePageParams {
+                snapshot_id: Some(id),
+                query: Some("£".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(stale.nodes.is_empty());
+        assert_eq!(stale.snapshot_id, None);
     }
 }

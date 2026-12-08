@@ -7,9 +7,9 @@ export interface GeneratedMcpToolDefinition {
 	annotations: Record<string, unknown>;
 }
 
-export const GENERATED_SERVER_VERSION = "0.7.53";
-export const GENERATED_TOOL_CATALOG_HASH = "03d66a3e0e8ee39a68fe551e1bfe6cfe99463ef8e3cdbbf53d8d6b501a8435ff";
-export const GENERATED_SHELL_TOOL_CATALOG_HASH = "12bfcef2bf761a9990ba46734fd6a93a54c04a39209bcf17e62eecc7441da87a";
+export const GENERATED_SERVER_VERSION = "0.7.67";
+export const GENERATED_TOOL_CATALOG_HASH = "a7527e977257abd2554817040a3196b0a39f2d6b0349d31cce28352a2e5953c0";
+export const GENERATED_SHELL_TOOL_CATALOG_HASH = "082b2cc96551dbcfa5158f220235b1069b6d44f09d43817f169e4d740dd3953e";
 export const GENERATED_MCP_TOOLS =
 [
   {
@@ -22,6 +22,26 @@ export const GENERATED_MCP_TOOLS =
     "description": "Focus a Linux desktop window by window_id, pid, app_id, wm_class, title, or terminal selectors when the compositor permits it. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -68,6 +88,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -166,6 +194,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "tty": {
           "default": null,
           "description": "Terminal tty: /dev/pts/N, pts/N or N.",
@@ -204,7 +243,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. A plain left click on an element whose first AT-SPI action is click, press, or toggle invokes that action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics. Explicit x/y default to raw screenshot capture pixels; coordinate_space=\"atspi\" with element_index or a semantic selector maps a global AT-SPI screen point through the element's KWin window and output geometry on KDE Wayland. A window target is raised and focused first (on GNOME Wayland, raising needs the Shell extension); nothing is sent when focus cannot be verified. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Click an element by index, semantic selector, or desktop coordinate pixels from screenshot metadata. A plain left click on an element whose first AT-SPI action is click, press, or toggle invokes that action, avoiding toolkit coordinate scaling. Entry activate and slider jump actions are not substituted for pointer clicks. Explicit coordinates, right clicks, and multi-clicks retain pointer semantics. Explicit x/y default to raw screenshot capture pixels; coordinate_space=\"atspi\" with element_index or a semantic selector maps a global AT-SPI screen point through the element's KWin window and output geometry on KDE Wayland. A window target is raised and focused first (on GNOME Wayland, raising needs the Shell extension); nothing is sent when focus cannot be verified. With delivery=\"background\", the point goes to the target window, in screenshot capture pixels or window-relative with relative=true, through a pointer of the server's own where the desktop has one, and the user's pointer stays where it is. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
         "ClickCoordinateSpace": {
@@ -213,6 +252,41 @@ export const GENERATED_MCP_TOOLS =
             "atspi"
           ],
           "type": "string"
+        },
+        "KeyboardDelivery": {
+          "description": "How type_text and press_key deliver input.",
+          "oneOf": [
+            {
+              "const": "focus",
+              "description": "Focus the target window, then type into it.",
+              "type": "string"
+            },
+            {
+              "const": "background",
+              "description": "Leave the user's keyboard focus alone and deliver through a route the\ncall names.",
+              "type": "string"
+            }
+          ]
+        },
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
         },
         "ScreenshotOutputFormat": {
           "enum": [
@@ -254,6 +328,18 @@ export const GENERATED_MCP_TOOLS =
           "default": "capture",
           "description": "Pixel space for explicit x/y: raw screenshot capture pixels (default),\nor global AT-SPI screen coordinates mapped through the element's KWin window."
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyboardDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"background\" sends the input through the agent's own pointer, so the\nuser's pointer and keyboard focus stay where they are: on X11 without\na window manager (an XInput 2 master pointer) and on sway 1.10 or later\n(a transient seat). On GNOME and KDE Plasma Wayland a virtual pen (a touch pan for\nscroll) leaves the user's pointer alone, but a click still focuses the\nwindow, and apps without tablet support ignore it. Needs a window\ntarget and x and y over that window, in screenshot capture pixels or,\nwith relative=true, from the window screenshot's crop origin; an\nelement has no background route. Elsewhere the\nfirst such call in a server session sends nothing and returns a\nnotice; repeated, and for every later such call, it goes through the\nuser's pointer as with \"focus\". Default: \"focus\"."
+        },
         "element_index": {
           "default": null,
           "description": "Element index from the latest get_app_state or include_tree snapshot.",
@@ -291,6 +377,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -404,6 +498,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "window_id": {
           "default": null,
           "description": "Window id from a recent list_windows. The first target field set\ndecides, in this order: window_id, pid, app_id, wm_class, window_title.",
@@ -474,9 +579,44 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Drag with the left button from one point to another in screenshot capture pixels. Takes no window target or relative coordinates. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Drag with the left button from one point to another in screenshot capture pixels. Takes no relative coordinates; a window target matters only with delivery=\"background\", which on GNOME and KDE Plasma Wayland drags with a virtual pen inside that window and leaves the user's pointer where it is (elsewhere the first such call returns a one-time notice, then later calls drag through the user's pointer). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "KeyboardDelivery": {
+          "description": "How type_text and press_key deliver input.",
+          "oneOf": [
+            {
+              "const": "focus",
+              "description": "Focus the target window, then type into it.",
+              "type": "string"
+            },
+            {
+              "const": "background",
+              "description": "Leave the user's keyboard focus alone and deliver through a route the\ncall names.",
+              "type": "string"
+            }
+          ]
+        },
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -487,6 +627,26 @@ export const GENERATED_MCP_TOOLS =
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "app_id": {
+          "default": null,
+          "description": "Application id, ignoring ASCII case: the full desktop id, or its last\ndot-separated segment.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyboardDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"background\" drags with a virtual pen on GNOME and KDE Plasma Wayland, so the\nuser's pointer stays where it is; both points must be on the target\nwindow, with no window stacked above them. Elsewhere the first such\ncall in a server session sends nothing and returns a notice;\nrepeated, and for every later such call, the drag goes through the\nuser's pointer as with \"focus\". Default: \"focus\"."
+        },
         "end_x": {
           "description": "End x in raw screenshot capture pixels.",
           "format": "int32",
@@ -531,8 +691,25 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_width": {
           "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pid": {
+          "default": null,
+          "description": "Process id. It must match exactly one window.",
           "minimum": 0,
           "type": [
             "integer",
@@ -590,6 +767,43 @@ export const GENERATED_MCP_TOOLS =
           "description": "Start y in raw screenshot capture pixels.",
           "format": "int32",
           "type": "integer"
+        },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
+        "window_id": {
+          "default": null,
+          "description": "Window id from a recent list_windows: the window a background drag\nruns in. The first target field set decides, in this order:\nwindow_id, pid, app_id, wm_class, window_title. A drag with\n\"focus\" delivery ignores the target.",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_title": {
+          "default": null,
+          "description": "Window title substring, ignoring ASCII case.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wm_class": {
+          "default": null,
+          "description": "Window manager class, an exact match ignoring ASCII case.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -623,9 +837,29 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it.",
+    "description": "Get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill; accessibility_tree_partial=true whenever the result holds only part of the tree. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it. For low-token use pass tree_detail=\"minimal\" and max_tree_bytes (0 returns no nodes yet still caches the whole tree under the snapshot_id), then search the snapshot with get_tree_page query, role or within.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -674,7 +908,7 @@ export const GENERATED_MCP_TOOLS =
         },
         "interactive_only": {
           "default": null,
-          "description": "Return only nodes that can be acted on (an action, editable text, or a\nvalue), plus headings, status/live regions, windows and dialogs.\nContainers are collapsed: each node's parent_index points at its\nnearest kept ancestor. element_index values are the same as in the full\ntree, so they work with click, perform_action and set_value.",
+          "description": "Return only nodes that can be acted on (an action, editable text, or a\nvalue), plus headings, status/live regions, windows and dialogs.\nContainers are collapsed: each node's parent_index points at its\nnearest kept ancestor. element_index values are the same as in the full\ntree, so they work with click, perform_action and set_value.\nThe full tree is still cached: get_tree_page with\ninteractive_only=false reads text this view leaves out; query, role\nand within search the same view unless interactive_only=false is passed.",
           "type": [
             "boolean",
             "null"
@@ -710,6 +944,15 @@ export const GENERATED_MCP_TOOLS =
         "max_nodes": {
           "default": null,
           "description": "Maximum raw AT-SPI nodes to inspect before compaction (default 1000, hard max 10000).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "default": null,
+          "description": "Most bytes of tree nodes to return inline (default and cap 32000).\n0 returns no nodes: the call still reads and caches the whole tree\nunder a new snapshot_id, so get_tree_page searches it (query, role,\nwithin) and element_index actions work on it. Errors, warnings and the\nreadiness block are returned as usual.",
           "minimum": 0,
           "type": [
             "integer",
@@ -794,6 +1037,18 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Node encoding: \"minimal\" (index, role, name, text, value and\ndistinguishing states only; the smallest), \"compact\" (the default), or\n\"full\". Overrides the node encoding verbose would choose; verbose still\nadds the diagnostics report."
+        },
         "tty": {
           "default": null,
           "description": "Terminal tty device (for example /dev/pts/3). Resolves a window target\nand scopes the tree when possible.",
@@ -840,10 +1095,40 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Return a page of the accessibility tree from the latest get_app_state or include_tree snapshot, starting at node offset (default 0). Use it when a tree was too large to return inline (accessibility_tree_spill is set) and the host cannot read the spill file; page with next_offset until it is null. Element indices match the snapshot, so element_index actions work on these nodes. Pass the snapshot's snapshot_id to refuse a page from a tree a later snapshot replaced. It does not read the desktop again.",
+    "description": "Return a page of the accessibility tree from the latest get_app_state or include_tree snapshot, starting at node offset (default 0). Use it when a tree was too large to return inline (accessibility_tree_spill is set) and the host cannot read the spill file; page with next_offset until it is null. Element indices match the snapshot, so element_index actions work on these nodes. Pass the snapshot's snapshot_id to refuse a page from a tree a later snapshot replaced. It does not read the desktop again. To search instead of paging everything, pass query (text in a node's name, text or description), role, or within (an element_index whose subtree to read); with tree_detail=\"minimal\" a search returns only the matching text. The cache holds the whole tree even after get_app_state interactive_only, so interactive_only=false reads page text that view left out.",
     "inputSchema": {
+      "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "interactive_only": {
+          "default": null,
+          "description": "Page only interactive nodes (true) or the whole cached tree (false).\nDefaults to how the snapshot was returned, so a get_app_state\ninteractive_only result pages the same way; pass false to read text\nthat view left out.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "offset": {
           "default": null,
           "description": "First node to return, counted from the start of the cached tree (default 0).",
@@ -853,11 +1138,48 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "query": {
+          "default": null,
+          "description": "Return only nodes whose name, text or description contains this,\nignoring case (for example a price symbol, a product word, or a\nheading). The offset counts matching nodes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "default": null,
+          "description": "Return only nodes whose role contains this, ignoring case (for example\nheading, link, or entry).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "snapshot_id": {
           "default": null,
           "description": "snapshot_id of the get_app_state or include_tree result being paged.\nIf a later snapshot replaced it, no nodes are returned.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Node encoding for this page: \"minimal\", \"compact\" or \"full\". Defaults\nto the encoding of the snapshot."
+        },
+        "within": {
+          "default": null,
+          "description": "Return only this element_index and the nodes below it, such as one\nresult list or article.",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -904,6 +1226,26 @@ export const GENERATED_MCP_TOOLS =
     "description": "Move a window to a new desktop position (frame top-left in desktop coordinates). Useful to recover windows that are partially off-screen. Works only through the computer-use-linux GNOME Shell extension or a generic X11/EWMH window manager (wmctrl); other window backends refuse it. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -950,6 +1292,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -1048,6 +1398,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "tty": {
           "default": null,
           "description": "Terminal tty: /dev/pts/N, pts/N or N.",
@@ -1103,6 +1464,26 @@ export const GENERATED_MCP_TOOLS =
     "description": "Invoke an accessibility action exposed by an element selected by index, identifier, or semantic selector. Defaults to the primary action unless action is provided. A stale semantic target can recover once with verified process/window ownership. Recovery invalidates cached indices; call get_app_state before further element_index actions. Pass the target app (pid, window_id, app_id, wm_class, or window_title, as for click) to refuse an element_index or selector from another app's or window's get_app_state snapshot, and an element_identifier owned by another pid; the window is not focused. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -1174,6 +1555,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -1279,6 +1668,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "window_id": {
           "default": null,
           "description": "Window id from a recent list_windows. The first target field set\ndecides, in this order: window_id, pid, app_id, wm_class, window_title.",
@@ -1317,9 +1717,44 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors), chords go through wtype instead. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma every key in a portal chord is a physical keycode. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Press a key or key-combination on the keyboard, optionally after focusing a target window or terminal selector. Key grammar (case-insensitive; hyphens/spaces ignored): combos join with '+', e.g. Ctrl+L or Ctrl+Shift+T. Modifiers: ctrl/control, alt/option, shift, meta/super/cmd/command. Named keys: enter/return, kp_enter (keypad Enter), escape/esc, tab, backspace, delete/del, space, home, end, pageup, pagedown, arrowleft/left, arrowright/right, arrowup/up, arrowdown/down, f1-f12. Plus single US letters a-z and digits 0-9. Anything else returns an error (never silently dropped). With PIXELFLUX_CU and PIXELFLUX_CU_TOKEN set, chords go to pixelflux. An unreachable pixelflux falls through to the routes below; a pixelflux error does not. On X11, chords go through xdotool (XTEST), or ydotool when xdotool is missing or cannot start. On Wayland, chords are sent through an active remote desktop portal keyboard session when one is available (or when ydotool is absent), falling back to ydotool otherwise. When ydotool is absent and the session has no RemoteDesktop portal (for example wlroots compositors) or CreateSession fails before any consent dialog, chords go through wtype instead; a request the user cancels in the portal dialog is never replayed. Portal chords send modifiers and named keys as keysyms so remapped keys (e.g. Caps Lock swapped with Control) follow the active keymap; letters and digits are physical US positions. On KDE Plasma every key in a portal chord is a physical keycode. Note: compositor-level shortcuts (e.g. Super+Up) may be consumed by GNOME before reaching the app. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. On an element, only keys that mean an action map (Enter or space on a button or menu item, space on a check box, radio button or toggle, Enter on a link or a single-line field with an activate action); others have no route there. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "KeyboardDelivery": {
+          "description": "How type_text and press_key deliver input.",
+          "oneOf": [
+            {
+              "const": "focus",
+              "description": "Focus the target window, then type into it.",
+              "type": "string"
+            },
+            {
+              "const": "background",
+              "description": "Leave the user's keyboard focus alone and deliver through a route the\ncall names.",
+              "type": "string"
+            }
+          ]
+        },
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -1335,6 +1770,43 @@ export const GENERATED_MCP_TOOLS =
           "description": "Application id, ignoring ASCII case: the full desktop id, or its last\ndot-separated segment outside a terminal match. A segment that matches several apps is\nrejected.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "browser_tab": {
+          "default": null,
+          "description": "Background delivery to a browser tab over DevTools: a target id, or a\ncase-insensitive substring of one page's URL or title. Needs\nCOMPUTER_USE_LINUX_DEVTOOLS (the loopback port of a browser the user\nstarted with --remote-debugging-port, or its DevToolsActivePort\nfile). Input goes to the tab's focused element.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyboardDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"focus\" focuses the target window and types into it. \"background\"\nleaves the user's keyboard focus where it is and delivers through the\nroute the call names: an element (element_index, element_identifier\nor role/name/states), a browser_tab, or a terminal (tty, terminal_pid,\nterminal_command, terminal_cwd, or a terminal window) whose program\nruns in tmux. When no route serves the target, the first such call in\na server session sends nothing and returns a notice; repeated, and\nfor every later such call, the input goes through normal focused\ninput (an element gets keyboard focus first, a browser_tab targets\nthe one window whose title contains it). A wrong or ambiguous target is still an\nerror. Default: \"background\" when an element or browser_tab is named,\nelse \"focus\"."
+        },
+        "element_identifier": {
+          "default": null,
+          "description": "A node's object_ref from get_app_state or get_tree_page, for\nbackground delivery to that element. Wins over element_index and the\nselectors.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "element_index": {
+          "default": null,
+          "description": "Background delivery to an element: its element_index from the latest\nget_app_state or include_tree snapshot. type_text inserts at its caret\n(or end) through AT-SPI EditableText and reads it back; press_key runs\nthe AT-SPI action the key means (Enter or space on a button or menu\nitem, space on a check box, radio button or toggle, Enter on a link\nor on a single-line field with an activate action).",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1376,11 +1848,27 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_width": {
           "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "default": null,
+          "description": "Background delivery to the element whose accessible name contains\nthis, ignoring case.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -1399,6 +1887,14 @@ export const GENERATED_MCP_TOOLS =
           "minimum": 1,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "default": null,
+          "description": "Background delivery to the element whose AT-SPI role contains this,\nignoring case (with name and states, it must match one element).",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -1435,6 +1931,22 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the result element_index or the selector comes from.\nIf a later snapshot replaced it, the call is refused before input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "states": {
+          "default": [],
+          "description": "AT-SPI states the background target element must all have.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "terminal_command": {
           "default": null,
           "description": "Substring of the command name or command line of a terminal's shell\nor foreground process, ignoring ASCII case.",
@@ -1467,6 +1979,17 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
         },
         "tty": {
           "default": null,
@@ -1512,6 +2035,26 @@ export const GENERATED_MCP_TOOLS =
     "description": "Resize a window in desktop pixels, unmaximizing it first if needed. Useful to fit a window fully on-screen. Through the computer-use-linux GNOME Shell extension, width and height set the frame; through a generic X11/EWMH window manager (wmctrl), they set the client area, and decorations add to it. Other window backends refuse it. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -1569,6 +2112,14 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_width": {
           "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
           "minimum": 0,
@@ -1661,6 +2212,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "tty": {
           "default": null,
           "description": "Terminal tty: /dev/pts/N, pts/N or N.",
@@ -1703,12 +2265,91 @@ export const GENERATED_MCP_TOOLS =
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Execute an ordered sequence of desktop actions (click, type_text, press_key, set_value, scroll, drag, activate_window, get_app_state, screenshot, or sleep_ms) strictly sequentially in a single tool call. Keeps the AT-SPI snapshot_id cache warm and propagates snapshot_id across steps by default. Stops on the first error unless stop_on_error=false, and returns compact step results plus up to the last 2 captured screenshots.",
+    "inputSchema": {
+      "$defs": {
+        "BatchStep": {
+          "properties": {
+            "args": {
+              "default": null,
+              "description": "JSON object of arguments for `tool`."
+            },
+            "sleep_ms": {
+              "default": null,
+              "description": "Pause for this many milliseconds (0 to 30000) instead of calling a tool.",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "tool": {
+              "default": null,
+              "description": "Name of a computer-use-linux tool to invoke (e.g. click, type_text, press_key, set_value, scroll, get_app_state, screenshot).\nOmit when using `sleep_ms`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "auto_snapshot_id": {
+          "default": null,
+          "description": "Automatically pass the latest `snapshot_id` returned by `get_app_state` or `include_tree` to subsequent element-targeted steps that omit `snapshot_id` (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "delay_ms": {
+          "default": null,
+          "description": "Optional delay in milliseconds inserted between steps (default 0, max 5000).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "steps": {
+          "description": "Ordered list of desktop steps (1 to 100) executed strictly sequentially.",
+          "items": {
+            "$ref": "#/$defs/BatchStep"
+          },
+          "type": "array"
+        },
+        "stop_on_error": {
+          "default": null,
+          "description": "Stop immediately on the first failed step (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "type": "object"
+    },
+    "name": "run_batch"
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; outside Hyprland background mode, a target without known bounds is refused, so pass full_screen=true there. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
+    "description": "Capture the screen and return it as a viewable, size-bounded image. Optionally target a window (window_id/pid/wm_class/title/app_id): the window is raised to the front and the image is cropped before any resize; outside Hyprland background mode, a target without known bounds is refused, so pass full_screen=true there. Pass monitor (a 0-based index in reading order: rows of monitors top to bottom, each row left to right) instead to capture one monitor at its own resolution, so a wide multi-monitor span is not shrunk to fit max_width; the caption then adds monitor, monitor_count, monitor_x and monitor_y, the monitor's origin in full-desktop click coordinates. Returns the image plus a JSON caption with returned and coordinate dimensions, scale, format, quality, source, cropped_to_window, and window_title. The crop origin is not reported; use relative=true on click or scroll for window-relative input. Callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the image there instead: the result is then only the caption, with file_path.",
     "inputSchema": {
       "$defs": {
         "ScreenshotOutputFormat": {
@@ -1770,6 +2411,15 @@ export const GENERATED_MCP_TOOLS =
         "max_width": {
           "default": null,
           "description": "Maximum returned screenshot width in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "monitor": {
+          "default": null,
+          "description": "Capture one monitor: its 0-based index in reading order. Monitors\nwhose vertical ranges overlap form a row; rows go top to bottom and\neach row left to right, so side-by-side monitors are numbered left to\nright even when they are not top-aligned. The desktop is captured and cropped to\nthat monitor before any resize, so a multi-monitor span is not shrunk\nto fit max_width. The caption reports monitor, monitor_count,\nmonitor_x and monitor_y, the monitor's origin in full-desktop\ncoordinates: image pixel (px, py) is click x = monitor_x + px / scale,\ny = monitor_y + py / scale. Not combined with a window target. Refused\nwhen the monitor layout cannot be read.",
           "minimum": 0,
           "type": [
             "integer",
@@ -1858,9 +2508,44 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Scroll an element, window, or point in a direction by a number of pages (5 wheel notches per page). With a window target and no x/y/element_index, scrolls at the centre of the targeted window; with no point or target, at the current pointer. A window target is raised and focused first; nothing is sent when focus cannot be verified. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Scroll an element, window, or point in a direction by a number of pages (5 wheel notches per page). With a window target and no x/y/element_index, scrolls at the centre of the targeted window; with no point or target, at the current pointer. A window target is raised and focused first; nothing is sent when focus cannot be verified. With delivery=\"background\", the point goes to the target window, in screenshot capture pixels or window-relative with relative=true, through a pointer of the server's own where the desktop has one, and the user's pointer stays where it is. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "KeyboardDelivery": {
+          "description": "How type_text and press_key deliver input.",
+          "oneOf": [
+            {
+              "const": "focus",
+              "description": "Focus the target window, then type into it.",
+              "type": "string"
+            },
+            {
+              "const": "background",
+              "description": "Leave the user's keyboard focus alone and deliver through a route the\ncall names.",
+              "type": "string"
+            }
+          ]
+        },
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -1878,6 +2563,18 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyboardDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"background\" sends the input through the agent's own pointer, so the\nuser's pointer and keyboard focus stay where they are: on X11 without\na window manager (an XInput 2 master pointer) and on sway 1.10 or later\n(a transient seat). On GNOME and KDE Plasma Wayland a virtual pen (a touch pan for\nscroll) leaves the user's pointer alone, but a click still focuses the\nwindow, and apps without tablet support ignore it. Needs a window\ntarget and x and y over that window, in screenshot capture pixels or,\nwith relative=true, from the window screenshot's crop origin; an\nelement has no background route. Elsewhere the\nfirst such call in a server session sends nothing and returns a\nnotice; repeated, and for every later such call, it goes through the\nuser's pointer as with \"focus\". Default: \"focus\"."
         },
         "direction": {
           "description": "up, down, left or right (case-insensitive).",
@@ -1920,6 +2617,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -2012,6 +2717,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "window_id": {
           "default": null,
           "description": "Window id from a recent list_windows. The first target field set\ndecides, in this order: window_id, pid, app_id, wm_class, window_title.",
@@ -2074,6 +2790,26 @@ export const GENERATED_MCP_TOOLS =
     "description": "Set the value of a settable accessibility element selected by index, identifier, or semantic selector. Editable-text writes are verified by exact readback; password fields are explicitly unverifiable. Pass the target app (pid, window_id, app_id, wm_class, or window_title, as for click) to refuse an element_index or selector from another app's or window's get_app_state snapshot, and an element_identifier owned by another pid; the window is not focused. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -2137,6 +2873,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "max_height": {
           "description": "Maximum returned post-action screenshot height in pixels (default 1920, hard-capped).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
           "minimum": 0,
           "type": [
             "integer",
@@ -2242,6 +2986,17 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
+        },
         "value": {
           "description": "A value that parses as a floating-point number (such as 5, -2.5, 1e3,\ninf or NaN, with no surrounding spaces) sets an element with the\nAT-SPI Value interface (slider, spin button). Otherwise the text\nreplaces an editable text element's contents. Text on a Value-only\nelement is refused.",
           "type": "string"
@@ -2315,9 +3070,44 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Type literal text using keyboard input, optionally after focusing a target window or terminal selector. Keyboard success confirms dispatch, not field-content verification; re-observe the target before retrying. On GNOME, when a configured keyboard layout group cannot type a character of the text, the text goes into the focused editable field of the verified target window through AT-SPI EditableText instead: inserted at the caret, replacing a selection, and reported as ok only when the field reads it back with the rest unchanged. Password fields, text with a newline, tab or other control character, and focus outside an editable field of that active window keep the refusal. X11 xdotool can silently substitute symbols under non-US or changing XKB layouts; inspect the text before pressing Enter or submitting it. The wtype backend rejects NUL and text over 131071 UTF-8 bytes before focus or indicators. On Hyprland, confirmed password fields are rejected, and ambiguous fields and terminals use private stdin for at most 100 Unicode characters per call. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+    "description": "Type literal text using keyboard input, optionally after focusing a target window or terminal selector. Keyboard success confirms dispatch, not field-content verification; re-observe the target before retrying. On GNOME, when a configured keyboard layout group cannot type a character of the text, the text goes into the focused editable field of the verified target window through AT-SPI EditableText instead: inserted at the caret, replacing a selection, and reported as ok only when the field reads it back with the rest unchanged. Password fields, text with a newline, tab or other control character, and focus outside an editable field of that active window keep the refusal. Pass paste_fallback=true on GNOME Wayland to try AT-SPI first and use portal clipboard paste when no AT-SPI edit is possible; every offered clipboard MIME type is restored, a newer owner is left unchanged, and paste success confirms dispatch only. Pass delivery=\"background\" (the default when an element or browser_tab is named) to leave the user's keyboard focus alone: input goes to a named element through AT-SPI, to a browser tab over a DevTools port the user opened (COMPUTER_USE_LINUX_DEVTOOLS), or to a terminal's program through tmux; when no route serves the target (the reason says which setting or desktop would open one), the first such call in a server session sends nothing and returns a notice (background.retry_to_continue=true); repeating it, and every later such call, goes through normal focused input and reports background.used=false. The result's background field names the route used. Into a named element the text goes in at its caret (or end) and must read back; a password field is filled unverified. X11 xdotool can silently substitute symbols under non-US or changing XKB layouts; inspect the text before pressing Enter or submitting it. The wtype backend rejects NUL and text over 131071 UTF-8 bytes before focus or indicators. On Hyprland, confirmed password fields are rejected, and ambiguous fields and terminals use private stdin for at most 100 Unicode characters per call. Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
     "inputSchema": {
       "$defs": {
+        "KeyboardDelivery": {
+          "description": "How type_text and press_key deliver input.",
+          "oneOf": [
+            {
+              "const": "focus",
+              "description": "Focus the target window, then type into it.",
+              "type": "string"
+            },
+            {
+              "const": "background",
+              "description": "Leave the user's keyboard focus alone and deliver through a route the\ncall names.",
+              "type": "string"
+            }
+          ]
+        },
+        "NodeDetail": {
+          "description": "How much of each node a result carries.",
+          "oneOf": [
+            {
+              "const": "minimal",
+              "description": "index, role, name, text that differs from the name, a value, and only\nthe states that tell nodes apart (focused, checked, expanded, ...).\nThe smallest encoding; element_index actions work on it unchanged.",
+              "type": "string"
+            },
+            {
+              "const": "compact",
+              "description": "Empty and default fields left out; actions by name.",
+              "type": "string"
+            },
+            {
+              "const": "full",
+              "description": "Every field, with action descriptions and keybindings.",
+              "type": "string"
+            }
+          ]
+        },
         "ScreenshotOutputFormat": {
           "enum": [
             "png",
@@ -2333,6 +3123,43 @@ export const GENERATED_MCP_TOOLS =
           "description": "Application id, ignoring ASCII case: the full desktop id, or its last\ndot-separated segment outside a terminal match. A segment that matches several apps is\nrejected.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "browser_tab": {
+          "default": null,
+          "description": "Background delivery to a browser tab over DevTools: a target id, or a\ncase-insensitive substring of one page's URL or title. Needs\nCOMPUTER_USE_LINUX_DEVTOOLS (the loopback port of a browser the user\nstarted with --remote-debugging-port, or its DevToolsActivePort\nfile). Input goes to the tab's focused element.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeyboardDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "\"focus\" focuses the target window and types into it. \"background\"\nleaves the user's keyboard focus where it is and delivers through the\nroute the call names: an element (element_index, element_identifier\nor role/name/states), a browser_tab, or a terminal (tty, terminal_pid,\nterminal_command, terminal_cwd, or a terminal window) whose program\nruns in tmux. When no route serves the target, the first such call in\na server session sends nothing and returns a notice; repeated, and\nfor every later such call, the input goes through normal focused\ninput (an element gets keyboard focus first, a browser_tab targets\nthe one window whose title contains it). A wrong or ambiguous target is still an\nerror. Default: \"background\" when an element or browser_tab is named,\nelse \"focus\"."
+        },
+        "element_identifier": {
+          "default": null,
+          "description": "A node's object_ref from get_app_state or get_tree_page, for\nbackground delivery to that element. Wins over element_index and the\nselectors.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "element_index": {
+          "default": null,
+          "description": "Background delivery to an element: its element_index from the latest\nget_app_state or include_tree snapshot. type_text inserts at its caret\n(or end) through AT-SPI EditableText and reads it back; press_key runs\nthe AT-SPI action the key means (Enter or space on a button or menu\nitem, space on a check box, radio button or toggle, Enter on a link\nor on a single-line field with an activate action).",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -2370,6 +3197,14 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "max_tree_bytes": {
+          "description": "Most bytes of include_tree nodes to return inline. 0 returns none: the\nwhole tree is still cached, so get_tree_page searches it and\nelement_index actions work on it. The action's own result is unchanged.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_width": {
           "description": "Maximum returned post-action screenshot width in pixels (default 1920, hard-capped).",
           "minimum": 0,
@@ -2377,6 +3212,19 @@ export const GENERATED_MCP_TOOLS =
             "integer",
             "null"
           ]
+        },
+        "name": {
+          "default": null,
+          "description": "Background delivery to the element whose accessible name contains\nthis, ignoring case.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paste_fallback": {
+          "default": false,
+          "description": "On GNOME Wayland, use portal clipboard paste when verified AT-SPI\ncannot insert the text. The previous clipboard is restored afterwards.",
+          "type": "boolean"
         },
         "pid": {
           "default": null,
@@ -2393,6 +3241,14 @@ export const GENERATED_MCP_TOOLS =
           "minimum": 1,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "default": null,
+          "description": "Background delivery to the element whose AT-SPI role contains this,\nignoring case (with name and states, it must match one element).",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -2428,6 +3284,22 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the result element_index or the selector comes from.\nIf a later snapshot replaced it, the call is refused before input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "states": {
+          "default": [],
+          "description": "AT-SPI states the background target element must all have.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "terminal_command": {
           "default": null,
@@ -2465,6 +3337,17 @@ export const GENERATED_MCP_TOOLS =
             "string",
             "null"
           ]
+        },
+        "tree_detail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Node encoding of the include_tree tree: \"minimal\", \"compact\" (the\ndefault) or \"full\". get_tree_page pages it in the same encoding."
         },
         "tty": {
           "default": null,

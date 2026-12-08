@@ -6,7 +6,7 @@
 # stdout is left to the MCP stream; every message goes to stderr.
 set -eu
 
-release=0.7.53-andy.1
+release=0.7.67-andy.1
 repo=cuitaocrazy/computer-use-linux
 workflow=$repo/.github/workflows/release.yml
 

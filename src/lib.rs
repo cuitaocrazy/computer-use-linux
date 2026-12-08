@@ -1,10 +1,13 @@
 mod abs_pointer;
 mod accessibility_guard;
+mod agent_seat;
 #[path = "atspi_tree.rs"]
 mod atspi_tree_impl;
+mod background_input;
 mod cli;
 mod command_runner;
 mod cosmic_helper;
+mod devtools;
 mod diagnostics_cache;
 #[path = "diagnostics.rs"]
 mod diagnostics_impl;
@@ -18,6 +21,7 @@ mod keyboard_keymap;
 mod pixelflux;
 mod pointer_path;
 mod remote_desktop;
+mod repl;
 mod screenshot_file;
 #[path = "screenshot.rs"]
 mod screenshot_impl;
@@ -27,6 +31,7 @@ mod terminal;
 mod test_sockets;
 mod tree_encoding;
 mod tree_spill;
+mod virtual_pen;
 mod windowing;
 mod windows;
 mod wlr_outputs;
@@ -35,7 +40,8 @@ mod ydotool;
 
 pub mod atspi_tree {
     pub(crate) use crate::atspi_tree_impl::{
-        accessibility_chrome_context, focused_element_summary_in_app, insert_text_at_focus,
+        accessibility_chrome_context, element_role_states_actions, focus_element,
+        focused_element_summary_in_app, insert_text_at_focus, insert_text_into_element,
         is_window_role, list_accessible_apps, object_ref_application_pid, object_ref_owner_pid,
         perform_action, perform_named_action, probe_focused_element, set_element_value,
         snapshot_accessibility_tree, snapshot_limits, AccessibleAppSummary, EditableTextSetOutcome,

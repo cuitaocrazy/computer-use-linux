@@ -7,6 +7,139 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The npm package is now `@avifen/computer-use-linux`. `@agent-sh/computer-use-linux` stays at 0.7.64: 0.7.65, 0.7.66 and 0.7.67 never reached npm, because the npm account that owns the old name cannot publish. Install with `npm install -g @avifen/computer-use-linux` or `pi install npm:@avifen/computer-use-linux`. The `computer-use-linux` command, the crate and the plugins keep their names. To move a Pi install, run `pi remove npm:@agent-sh/computer-use-linux` first.
+- The npm publish job passes the `NPM_TOKEN` secret again. npm sets a trusted publisher only on a package that exists, so the first release of the new name needs the token. Trusted publishing takes over once the new package trusts the workflow.
+
+## [0.7.67] - 2026-12-02
+
+### Security
+
+- Update the Pi development dependency `ws` to 8.23.1 for GHSA-37g9-w4hg-h9qr.
+
+- Update the Pi and schema-check dependencies to minimatch 11.0.10 (GHSA-cf2h-pxjq-68xw) and cross-spawn 7.1.2 (GHSA-ghv9-86vm-4v8m), both pinned exactly by the Pi agent packages and so forced through `overrides`. The bundled MCP client carries cross-spawn and is regenerated.
+
+### Fixed
+
+- `type_text` through RemoteDesktop portal keysyms (GNOME Wayland and other portal sessions) sends a newline as Return instead of Linefeed, which text widgets ignore, so line breaks no longer vanish from the typed text. A CRLF pair types one Return, as on the X11 route. The X11 route had the same fault ([#247](https://github.com/agent-sh/computer-use-linux/issues/247)) ([#533](https://github.com/agent-sh/computer-use-linux/issues/533)).
+
+## [0.7.66] - 2026-11-27
+
+### Changed
+
+- The tag's release run now points the plugin at the new version itself, once the release assets are uploaded, so pushing the tag is the whole release.
+- npm publishing uses trusted publishing (GitHub OIDC) instead of a stored token, and published versions carry provenance.
+
+## [0.7.65] - 2026-11-27
+
+### Added
+
+- Screenshots come from `grim` ahead of the DBus routes on a Wayland session whose compositor implements wlr-screencopy (Sway, Hyprland, niri, river, labwc) when grim is installed: no consent dialog, nothing written to disk, and exact at fractional scales. `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND=grim` forces it; `doctor` reports `grim` as a screenshot route there. Thanks to [@codelllc09](https://github.com/codelllc09) ([#523](https://github.com/agent-sh/computer-use-linux/pull/523)).
+
+### Fixed
+
+- `press_key` chords reach wtype on a session whose portal exports RemoteDesktop but answers `CreateSession` with response code 2 before any consent dialog (no backend serves it, as with `xdg-desktop-portal-gnome` or `-gtk` on niri), when ydotool is absent and the portal is not forced. Response code 1, a cancellation in the portal dialog, and failures at later steps stay final. Thanks to [@codelllc09](https://github.com/codelllc09) ([#522](https://github.com/agent-sh/computer-use-linux/pull/522)).
+- The Claude Code and Codex plugin starts when the release it pins cannot be downloaded. It runs the newest cached version and tries the pinned one again in the background, instead of failing every start with curl's 404. The plugin version now moves to a release only after the release is published: `scripts/bump_plugin_version.sh` refuses until every asset is downloadable, and a CI check fails while the plugin names a version without published binaries. Thanks to [@martin152](https://github.com/martin152) ([#524](https://github.com/agent-sh/computer-use-linux/issues/524)).
+- The plugin no longer downloads all three binaries before the MCP server can answer. A detached process downloads them, main binary first, keeps going when the client gives up on the handshake, and resumes a partial file at the next start, so a slow link no longer starts from zero each time. After an update, the cached version runs while the new one is still downloading (`COMPUTER_USE_LINUX_PLUGIN_UPDATE_WAIT`, default 5 seconds). The server tries the activity indicator again on a later action when its binary was missing, so it appears once the download lands, and a failed helper no longer holds back the other one. Thanks to [@martin152](https://github.com/martin152) ([#525](https://github.com/agent-sh/computer-use-linux/issues/525)).
+
+## [0.7.64] - 2026-11-26
+
+### Fixed
+
+- `type_text` takes an opt-in `paste_fallback` on GNOME Wayland. It tries verified AT-SPI insertion first, then uses the Remote Desktop portal clipboard when no AT-SPI edit is possible, allowing CJK and input-method-affected text into apps without editable AT-SPI. Every offered clipboard MIME type is restored, and a newer clipboard owner is left unchanged. Thanks to [@Fingxing2025](https://github.com/Fingxing2025) ([#516](https://github.com/agent-sh/computer-use-linux/issues/516)).
+
+## [0.7.63] - 2026-11-26
+
+### Fixed
+
+- The DevTools background-input test launches Chromium with `--password-store=basic`, matching the other browser fixtures and avoiding a GNOME keyring unlock prompt on desktops with a locked login keyring. Thanks to [@rubin55](https://github.com/rubin55) ([#514](https://github.com/agent-sh/computer-use-linux/issues/514)).
+
+## [0.7.62] - 2026-11-24
+
+### Fixed
+
+- Background `scroll` works on a rotated or flipped monitor. The touch pan's device values undo the turn the compositor gives a touchscreen on that monitor, for all eight output transforms: mutter turns by the whole transform (`meta_monitor_manager_get_monitor_matrix`), KWin by the rotation without the flip (`devicePointToGlobalPosition`). Measured with each transform on KWin 6.6 and on GNOME Shell 46 (there with the touchscreen on the whole layout): the touch starts on the point and the finger moves straight up. The turn mutter gives a touchscreen mapped to a monitor is checked against its transform matrices. On KDE, an output rotation `kscreen-doctor -j` cannot give is now no route (the notice, then focused input) instead of an error on every call.
+
+## [0.7.61] - 2026-11-24
+
+### Added
+
+- `tree_detail` on `get_app_state`, `get_tree_page` and post-action `include_tree`: `"minimal"` returns each node as its index, role, name, text that differs from the name, value and distinguishing states only, beside `"compact"` (the default) and `"full"`. On an eBay results page it fit 328 interactive nodes in the inline budget where compact fit 112.
+- `max_tree_bytes` on `get_app_state` and post-action `include_tree` caps the inline tree; `0` returns no nodes while the whole tree is still read, cached under the new `snapshot_id` and written to the spill file. Errors, warnings, truncation and the readiness block are unchanged.
+- `get_app_state` with `interactive_only: true` also keeps the whole compacted tree beside the interactive view, for `get_tree_page` only: actions still resolve against the interactive view exactly as before.
+- `get_tree_page` searches the cached snapshot with `query` (case-insensitive text in a node's name, text or description), `role` and `within` (an `element_index` subtree, bounded on the whole tree), and takes `interactive_only` and `tree_detail`. Measured over an eBay search and listing sequence, tool results fell from about 404 KB (20 calls) to about 41 KB (15 calls).
+- Background `click` and `scroll` take `relative: true`: `x` and `y` measured from the target window's screenshot crop are mapped through the window's bounds and the capture scale to capture pixels, and then go through the same checks as any background point (on the target window, not covered). A client that works in window coordinates, such as a desktop bridge sending window-relative clicks, no longer converts them itself ([#480](https://github.com/agent-sh/computer-use-linux/issues/480)). A relative background call without a window target is refused with nothing sent. Elements and `coordinate_space: "atspi"` still have no background route.
+- `run_batch` runs 1 to 100 desktop tool calls in order in one call. It cannot reach `run_shell`, `js` or itself.
+- `js` and `js_reset`: a persistent Node.js REPL with a `desktop` API for multi-step scripts, opt-in on stdio with `COMPUTER_USE_LINUX_ENABLE_REPL=1` (or `COMPUTER_USE_LINUX_REPL_ONLY=1` for only these two tools). It is never registered over HTTP. Enabling it lets the model run code as the user, like `COMPUTER_USE_LINUX_ENABLE_SHELL=1`. The worker's empty environment, string code generation block and Node permission flag are defence in depth, not a sandbox. Contributed by [@bvolpato](https://github.com/bvolpato) ([#505](https://github.com/agent-sh/computer-use-linux/pull/505)).
+- `accessibility_tree_partial` on `get_app_state` and post-action `include_tree` results: `true` whenever the result holds only the leading nodes of the tree.
+
+### Fixed
+
+- A tree too large to return inline whose spill file could not be written came back as its leading nodes with no field saying so. `accessibility_tree_partial` now marks it, and the `js` worker's `find`, `findAll`, `summary`, `waitFor` and string clicks no longer treat that prefix as the whole tree: `getAppState` pages the rest from the cached snapshot.
+
+## [0.7.60] - 2026-11-22
+
+### Fixed
+
+- Background `click`, `drag` and `scroll` on KDE Plasma Wayland were refused when `/usr/bin/kwin_wayland` carried file capabilities such as `cap_sys_nice=ep` (Fedora and other distros): a non-dumpable process leaves `/proc/<pid>/environ` root-only, so the `KWIN_WAYLAND_EMULATE_TABLET` check failed closed. When KWin's own environment is unreadable, the server now reads KWin's `kwin_wayland_wrapper` parent (or `org.kde.KWinWrapper` when `/proc/<pid>` is hidden), a direct `Xwayland` child of KWin, or KWin's systemd user `.service` unit before refusing ([#498](https://github.com/agent-sh/computer-use-linux/issues/498)).
+
+## [0.7.59] - 2026-11-20
+
+### Added
+
+- KDE Plasma Wayland (KWin 6.3 and later) gets the virtual pen and touchscreen for `click`, `drag` and `scroll` with `delivery: "background"`, as routes `kwin-pen` and `kwin-touch`: the user's mouse pointer stays where it is. KWin maps the pen to the whole workspace and the touchscreen to the output under the point through `org.kde.KWin.InputDevice`, read back before input, and the server removes what KWin wrote for these devices into `kcminputrc` once they are gone. The point is checked through KWin scripting against KWin's stacking order (panels, popups and notifications included), on the current desktop and activity; Show Desktop and full-screen effects such as the Overview refuse the call. KWin's `SyncWithMouse` tablet option and `KWIN_WAYLAND_EMULATE_TABLET`, which move or click the user's pointer, leave no route. Measured on KWin 6.6.7 on a DRM output with GTK 4.
+
+### Fixed
+
+- A background right click on GNOME 48 and later arrived as a middle click and a middle click as a right click: GNOME 48 changed the stylus button defaults (`button-action` to `right`, `secondary-button-action` to `middle`), and mutter rewrites the pen's buttons by them. The server now sets both actions for its own pen (the settings path keyed by its vendor and product id) before every action, so mutter hands clients the button the pen pressed, and resets them when the pen goes away. Measured with GNOME 48's defaults on GNOME Shell 46, with GTK 4 and with native Wayland and Xwayland Chromium; mutter 48 and later read the same explicit values (from mutter's source). Reported by [@Ondra-Zik](https://github.com/Ondra-Zik), who found the lower button gives a right click in Chromium ([#480](https://github.com/agent-sh/computer-use-linux/issues/480)).
+- A background scroll within 8 seconds of a background click or drag sent nothing: libinput pairs a pen with the first touchscreen it sees and drops that screen's touches while the pen is in proximity, and for 90 ms after it leaves. The same pairing could silence the user's own touchscreen while the pen hovered. The pen now leaves proximity at the end of each action instead of hovering for 8 seconds, and a scroll waits out the 90 ms.
+
+## [0.7.58] - 2026-11-20
+
+### Added
+
+- On GNOME Wayland, `click`, `drag` and `scroll` with `delivery: "background"` go through a virtual pen and touchscreen, so the user's mouse pointer stays where it is ([#480](https://github.com/agent-sh/computer-use-linux/issues/480)). The idea and the tested approach come from [@Ondra-Zik](https://github.com/Ondra-Zik). Mutter gives a tablet tool its own cursor and sends its events through the tablet protocol. Left, right and middle clicks are a pen tap and the upper and lower barrel buttons, a drag is a pen stroke inside one window, and a scroll is a one-finger touch pan (60 logical pixels per notch). The point must be on the target window, on the visible workspace, with no window above it, checked through the GNOME Shell extension before input; a locked screen or an open overview refuses the call. A tap or a touch still focuses the window, apps without tablet support never see the pen, and the pen hovers for 8 seconds after an action. `drag` takes `delivery` and a window target for this. Results name the route `gnome-pen` or `gnome-touch`, and `doctor` reports it in `capabilities.background_pointer`. When mutter maps a device elsewhere than the point needs, the server sets that device's own output setting and resets it when the device goes away. The uinput pointer stays the default: it reaches every client.
+
+## [0.7.57] - 2026-11-20
+
+### Added
+
+- `type_text` and `press_key` take `delivery: "background"`, which reaches the target without moving the user's keyboard focus, the keyboard half of [#480](https://github.com/agent-sh/computer-use-linux/issues/480). The target picks the route, and the result's `background` field names it. An element from `get_app_state` (`element_index`, `element_identifier` or `role`/`name`/`states`) takes text through AT-SPI EditableText at its caret or end, read back like the focused-field fallback; a password field is filled and reported unverifiable. `press_key` on an element runs the AT-SPI action the key means: Enter or space on a button or menu item, space on a check box, radio button or toggle, Enter on a link or on a single-line field with an `activate` action, and nothing else. `browser_tab` sends text (`Input.insertText`, read back in inputs and textareas) and keys (`Input.dispatchKeyEvent`) to a tab of a browser the user started with `--remote-debugging-port`, named by the new `COMPUTER_USE_LINUX_DEVTOOLS` (a port or a `DevToolsActivePort` path; loopback only, and only to a listener of the same user). A terminal named by `tty` or the terminal selectors is reached through kitty remote control, `wezterm cli`, tmux, GNU screen, TIOCSTI where the kernel allows it to this process, or the terminal's pty master through `pidfd_getfd` where ptrace rules allow it, and the result names the channel. On Hyprland with `COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND=1`, a plain window target goes through `send_key_state`. Naming an element or `browser_tab` selects background delivery by itself. `doctor` lists the usable routes in `capabilities.background_input`. Requested by [@Ondra-Zik](https://github.com/Ondra-Zik) ([#480](https://github.com/agent-sh/computer-use-linux/issues/480)).
+- Background delivery reaches a whole window through the agent's own seat where the desktop ships one, the rest of [#480](https://github.com/agent-sh/computer-use-linux/issues/480). On X11, an XInput 2 master pointer and keyboard (`XIChangeHierarchy`, `XISetFocus`, its XTEST device) types into the target while the user's master keeps its focus and cursor; keys a window manager grabs have no agent-seat route, and a master left by a killed server is removed by the next one. On sway 1.10 and later, an `ext-transient-seat-v1` seat with a virtual keyboard and pointer, focused on the target with foreign-toplevel activation; Xwayland windows, GTK and Chromium clients (which never bind a seat added after they start), Alt and Super chords, and chords the sway config binds have no agent-seat route. On Hyprland the route is `sendkeystate` without `COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND`. GNOME, KDE Plasma, COSMIC, niri, labwc and river-classic run one seat and have no agent-seat route. A terminal window no terminal channel reaches falls back to the seat. `click` and `scroll` take `delivery: "background"` with `x`/`y` and a window target for the agent pointer on sway, and on X11 when no window manager runs; the point must be over that window. The X11 master exists only while in use (ten idle minutes, or until the server exits); the sway seat exists for one call, since wtype and similar tools bind the last seat they see. On sway, keys have no agent-seat route outside the default binding mode. `doctor` reports `seat` in `capabilities.background_input` and the route, or why there is none, in `capabilities.background_seat`. Requested by [@Ondra-Zik](https://github.com/Ondra-Zik) ([#480](https://github.com/agent-sh/computer-use-linux/issues/480)).
+- A background call (`type_text`, `press_key`, `click`, `scroll`) that no background route can serve, because the desktop, window manager or app lacks one, is not blocked. The first such call in a server session sends nothing and returns a notice: `ok: false` without `isError`, `background: {"requested": true, "used": false, "delivered": false, "reason": "...", "retry_to_continue": true}`, and a message with the reason and the setting that would open a route where there is one, that normal input moves the user's keyboard focus and pointer, and that [agent-workspace-linux](https://github.com/agent-sh/agent-workspace-linux) gives the agent its own session. Repeating the call, and every later call with no route, goes through normal focused input and reports only `background: {"requested": true, "used": false}`. An element gets keyboard focus through AT-SPI `GrabFocus` first; a `browser_tab` targets the one window whose title contains the tab's name. The notice is per MCP session (each HTTP session has its own). Wrong, ambiguous or stale targets, a terminal pty from another devpts instance, a point outside the target or screen, the X server's Ctrl+Alt+F-key and Ctrl+Alt+BackSpace chords on the agent seat, and failures after input started stay errors.
+- The `press_key` grammar accepts `KP_Enter` (keypad Enter) on every backend.
+
+### Changed
+
+- The npm package README covers the npm install, host quick starts and the wrapper, and links to the main README for tool contracts and desktop notes, which it used to repeat.
+
+## [0.7.56] - 2026-11-17
+
+### Added
+
+- On Umbriel, screenshots capture every output with `dms screenshot all` when the DMS shell is installed, falling back to the portal. `COMPUTER_USE_LINUX_SCREENSHOT_BACKEND=dms` selects the route explicitly. While captures cover every output, the Umbriel backend also reports window bounds on multi-output layouts; in the portal fallback they stay left out, and the server reads them again for each capture before cropping, so a `dms`-to-portal fallback cannot crop with bounds from the other capture space. `doctor` reports the route as `platform.dms_screenshot` and lists `dms` in `capabilities.screenshot`. `screenshot` with `monitor` crops each output from a `dms` capture and is refused on the portal fallback, where the capture is one output of several. Thanks to [@christiantwu](https://github.com/christiantwu) ([#468](https://github.com/agent-sh/computer-use-linux/pull/468)).
+
+### Fixed
+
+- uinput pointer actions on Umbriel with more than one output no longer land off target. xdg-desktop-portal-umbriel captures one output for a non-interactive screenshot while the compositor maps an absolute device across the whole layout, so with two stacked outputs every click landed at twice the intended height. When a capture is one output of several, the device now covers the whole layout and coordinates are offset by the captured output's position; the device is replaced when the layout changes. A capture that matches neither the layout nor the first output, within a pixel per output, creates no device. On Umbriel the first device of a session is sized from the capture the point was mapped in instead of a second capture, which could come from the other route. Thanks to [@christiantwu](https://github.com/christiantwu) ([#468](https://github.com/agent-sh/computer-use-linux/pull/468)).
+
+## [0.7.55] - 2026-11-16
+
+### Added
+
+- `screenshot` takes `monitor`, a 0-based index in reading order (monitors whose vertical ranges overlap form a row; rows go top to bottom and each row left to right, so side-by-side monitors that are not top-aligned are still numbered left to right), and captures that one monitor at its own resolution instead of shrinking the whole multi-monitor span to fit `max_width`. The caption adds `monitor`, `monitor_count`, `monitor_x` and `monitor_y`, the monitor's origin in full-desktop coordinates, so a pixel in the image maps to a click at `monitor_x + px / scale`. It is refused with a window target, and when the monitor layout of the capture cannot be read. Reported by [@imrightguy](https://github.com/imrightguy) ([#473](https://github.com/agent-sh/computer-use-linux/issues/473)).
+
+### Fixed
+
+- `install.sh` no longer removes the GNOME Shell extension when `XDG_CACHE_HOME` is on a different filesystem from `~/.local/share`. `gnome-extensions install` unpacks into the cache directory and renames the result into place after deleting the installed copy, so the rename failed with a cross-device error and left no extension. The installer now unpacks next to the extensions directory.
+
+## [0.7.54] - 2026-11-15
+
+### Added
+
+- Umbriel window backend: `list_windows`, `focused_window` and exact `activate_window` through the `umbriel` CLI (`umbriel windows --json`, `umbriel msg window-focus`), with pids, workspaces and, with one enabled output, bounds in capture pixels. It answers ahead of the generic wlr-foreign-toplevel backend, which reports neither pids nor bounds. The server takes `UMBRIEL_SOCKET` from the session's environment when the MCP host did not pass it, and Pi and Codex pass it. Thanks to [@christiantwu](https://github.com/christiantwu) ([#467](https://github.com/agent-sh/computer-use-linux/pull/467)).
+
 ## [0.7.53] - 2026-11-12
 
 ### Added
@@ -1205,7 +1338,21 @@ Wayland first; X11 best effort through AT-SPI and ydotool. Validated against GNO
   status, extension status, ydotool socket readiness, and portal coverage in
   a single JSON document.
 
-[Unreleased]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.53...HEAD
+[Unreleased]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.67...HEAD
+[0.7.67]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.66...v0.7.67
+[0.7.66]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.65...v0.7.66
+[0.7.65]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.64...v0.7.65
+[0.7.64]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.63...v0.7.64
+[0.7.63]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.62...v0.7.63
+[0.7.62]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.61...v0.7.62
+[0.7.61]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.60...v0.7.61
+[0.7.60]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.59...v0.7.60
+[0.7.59]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.58...v0.7.59
+[0.7.58]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.57...v0.7.58
+[0.7.57]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.56...v0.7.57
+[0.7.56]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.55...v0.7.56
+[0.7.55]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.54...v0.7.55
+[0.7.54]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.53...v0.7.54
 [0.7.53]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.52...v0.7.53
 [0.7.52]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.51...v0.7.52
 [0.7.51]: https://github.com/agent-sh/computer-use-linux/compare/v0.7.50...v0.7.51

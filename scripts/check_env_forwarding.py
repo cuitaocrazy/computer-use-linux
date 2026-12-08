@@ -52,15 +52,31 @@ CODEX_DEFAULTS = {
 NOT_ENVIRONMENT = {
     "ALT": "modifier name",
     "CTRL": "modifier name",
+    "DELETE": "ICCCM clipboard meta-target name",
     "F10": "key name",
     "F11": "key name",
     "F12": "key name",
     "GET_FOCUSED_WINDOW": "labwc IPC request",
     "GET_WINDOWS": "labwc IPC request",
     "IHDR": "PNG chunk type",
+    "KITTY_LISTEN_ON": "read from the environment of a process on the target tty, not the server's",
+    "KITTY_WINDOW_ID": "read from the environment of a process on the target tty, not the server's",
+    "KWIN_WAYLAND_EMULATE_TABLET": "read from KWin's environment, not the server's",
+    "MULTIPLE": "ICCCM clipboard meta-target name",
     "PICTURES": "xdg-user-dir argument",
+    "SAVE_TARGETS": "ICCCM clipboard meta-target name",
+    "SCREEN": "GNU screen's server process name",
+    "XK_": "X keysym name prefix",
     "SHIFT": "modifier name",
+    "STY": "read from the environment of a process on the target tty, not the server's",
     "SUPER": "modifier name",
+    "TARGETS": "ICCCM clipboard meta-target name",
+    "TIMESTAMP": "ICCCM clipboard meta-target name",
+    "TIOCSTI": "ioctl name in a message",
+    "TMUX": "read from the environment of a process on the target tty, not the server's",
+    "TMUX_TMPDIR": "read from the environment of a tmux client on the target tty, not the server's",
+    "UTF8_STRING": "X11/Xwayland UTF-8 clipboard target name",
+    "WEZTERM_UNIX_SOCKET": "read from the environment of a process on the target tty and passed to wezterm cli",
 }
 
 # Variables the server reads that hosts are not expected to pass.
@@ -74,7 +90,9 @@ NOT_PASSED = {
 
 # Variables one host leaves out on purpose.
 PI_NOT_PASSED = {
+    "COMPUTER_USE_LINUX_ENABLE_REPL": "adds js/js_reset to tools/list, and the Pi client refuses a catalog that differs from its generated one",
     "COMPUTER_USE_LINUX_NOTIFY_ON_COMPLETE": "adds complete_interaction to tools/list, and the Pi client refuses a catalog that differs from its generated one",
+    "COMPUTER_USE_LINUX_REPL_ONLY": "restricts tools/list to js/js_reset, and the Pi client refuses a catalog that differs from its generated one",
 }
 CODEX_NOT_PASSED = {
     "LC_": "prefix for run_shell's inherited locale; Codex passes LANG and LC_ALL only",
