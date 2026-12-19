@@ -18,6 +18,7 @@ mod hyprland_input;
 mod identity;
 pub mod indicator;
 mod keyboard_keymap;
+mod niri_clipboard;
 mod pixelflux;
 mod pointer_path;
 mod remote_desktop;
@@ -56,8 +57,8 @@ pub mod atspi_tree {
 pub mod diagnostics {
     pub use crate::diagnostics_impl::{
         doctor_report, hydrate_session_bus_env, AccessibilityReport, CapabilityMap, Check,
-        DoctorReport, InputReport, PlatformReport, PortalReport, PreferredBackends,
-        ReadinessReport, ScreenshotCaptureStatus, WindowingReport,
+        DoctorReport, InputReport, LastScreenshotCapture, PlatformReport, PortalReport,
+        PreferredBackends, ReadinessReport, ScreenshotCaptureStatus, WindowingReport,
     };
     pub(crate) use crate::diagnostics_impl::{
         setup_accessibility_report, wtype_compatible_wayland_desktop, SetupReport,
@@ -67,7 +68,7 @@ pub mod diagnostics {
 pub mod screenshot {
     pub(crate) use crate::screenshot_impl::{
         capture_screenshot, prepare_screenshot_payload, ScreenshotCapture, ScreenshotOutputFormat,
-        ScreenshotPayloadOptions,
+        ScreenshotPayloadOptions, PORTAL_SOURCE,
     };
     pub use crate::screenshot_impl::{capture_screenshot_raw, RawScreenshotCapture};
 }
